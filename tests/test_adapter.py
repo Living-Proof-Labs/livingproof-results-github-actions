@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 import zipfile
 from io import BytesIO
+from urllib.error import HTTPError, URLError
 
 import pytest
+from livingproof_results import StoreUnavailableError, store
 
 from livingproof_results_github_actions import adapter
+
+
+def test_parse_owner_repo():
+    assert adapter.parse_owner_repo("Living-Proof-Labs/demo") == ("Living-Proof-Labs", "demo")
+    with pytest.raises(ValueError, match="Invalid repository"):
+        adapter.parse_owner_repo("invalid")
 
 
 def test_parse_run_ref():
@@ -32,3 +41,84 @@ def test_rejects_path_traversal_in_zip(tmp_path):
         archive.writestr("../escape.json", "{}")
     with pytest.raises(ValueError, match="Unsafe archive entry path"):
         adapter.materialize_results_zip(buf.getvalue(), tmp_path)
+
+
+def test_stage_and_materialize_roundtrip_with_payload_files(tmp_path):
+    source_dir = tmp_path / "source"
+    run_id = "0193a8f0-0000-7000-8000-000000000001"
+    store.save_run(source_dir, run_id, {"id": run_id, "outcome": "PASS"})
+    media = tmp_path / "cam.mp4"
+    media.write_bytes(b"\x00\x01video")
+    store.save_file(source_dir, run_id, media, "media/cam.mp4")
+
+    stage_dir = tmp_path / "stage"
+    adapter.stage_results(source_dir, stage_dir)
+    assert (stage_dir / "index.json").is_file()
+    assert (stage_dir / "runs" / run_id / "run.json").is_file()
+    assert (stage_dir / "runs" / run_id / "media" / "cam.mp4").read_bytes() == b"\x00\x01video"
+
+    # Zip the staged folder just like actions/upload-artifact does
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for path in sorted(stage_dir.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(stage_dir).as_posix())
+
+    restored_dir = tmp_path / "restored"
+    result = adapter.load_artifact(
+        "Living-Proof-Labs/demo#99",
+        restored_dir,
+        "token-123",
+        fetcher=lambda _o, _r, _a, _t: buf.getvalue(),
+    )
+    assert result["runs"] == [run_id]
+    assert result["index"] == str(restored_dir / "index.json")
+    assert (restored_dir / "runs" / run_id / "media" / "cam.mp4").read_bytes() == b"\x00\x01video"
+    run_idx = json.loads(
+        (restored_dir / "runs" / run_id / "index.json").read_text(encoding="utf-8")
+    )
+    assert run_idx == {"id": run_id, "run": "run.json", "files": ["media/cam.mp4"]}
+
+
+def test_list_artifacts_pagination_and_filtering():
+    def fake_fetch(_owner, _repo, _token):
+        return {
+            "artifacts": [
+                {"id": 1, "name": "results-a", "expired": False, "size_in_bytes": 10},
+                {"id": 2, "name": "other-b", "expired": False, "size_in_bytes": 20},
+                {"id": 3, "name": "results-expired", "expired": True, "size_in_bytes": 30},
+            ]
+        }
+
+    page = adapter.list_artifacts_page(
+        "Living-Proof-Labs",
+        "demo",
+        "tok",
+        name_prefix="results-",
+        fetcher=fake_fetch,
+    )
+    assert page.total == 1
+    assert page.items[0]["run_ref"] == "Living-Proof-Labs/demo#1"
+
+
+def test_github_get_maps_transient_errors_to_store_unavailable(monkeypatch):
+    def fake_urlopen_503(_req, timeout=60):
+        raise HTTPError("https://api.github.com/x", 503, "Service Unavailable", {}, None)
+
+    monkeypatch.setattr(adapter, "urlopen", fake_urlopen_503)
+    with pytest.raises(StoreUnavailableError, match="retry later"):
+        adapter.download_artifact_zip("o", "r", "1", "secret-tok")
+
+    def fake_urlopen_404(_req, timeout=60):
+        raise HTTPError("https://api.github.com/x", 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(adapter, "urlopen", fake_urlopen_404)
+    with pytest.raises(FileNotFoundError):
+        adapter.download_artifact_zip("o", "r", "1", "secret-tok")
+
+    def fake_urlopen_net(_req, timeout=60):
+        raise URLError("connection reset")
+
+    monkeypatch.setattr(adapter, "urlopen", fake_urlopen_net)
+    with pytest.raises(StoreUnavailableError, match="unavailable"):
+        adapter.download_artifact_zip("o", "r", "1", "secret-tok")

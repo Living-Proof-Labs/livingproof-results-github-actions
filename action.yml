@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Stage and upload Living Proof Labs results
+description: Stage a canonical results folder and upload it as a GitHub Actions artifact.
+
+inputs:
+  source:
+    description: Path to the local canonical results folder containing runs/.
+    required: true
+  run-id:
+    description: Optional single run ID to stage instead of all runs in source.
+    required: false
+    default: ''
+  artifact-name:
+    description: Name of the uploaded GitHub Actions artifact.
+    required: false
+    default: livingproof-results-${{ github.run_id }}-${{ github.run_attempt }}
+  retention-days:
+    description: Number of days to retain the uploaded results artifact.
+    required: false
+    default: '30'
+  stage-dir:
+    description: Local staging directory path before artifact upload.
+    required: false
+    default: ${{ runner.temp }}/livingproof-results-stage
+
+outputs:
+  stage-dir:
+    description: Path to the staged canonical results folder.
+    value: ${{ steps.stage.outputs.stage-dir }}
+  artifact-name:
+    description: Name of the uploaded GitHub Actions artifact.
+    value: ${{ inputs.artifact-name }}
+  artifact-id:
+    description: GitHub Actions artifact ID for the uploaded results.
+    value: ${{ steps.upload.outputs.artifact-id }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+
+    - name: Stage canonical results folder
+      id: stage
+      shell: bash
+      env:
+        INPUT_SOURCE: ${{ inputs.source }}
+        INPUT_STAGE_DIR: ${{ inputs.stage-dir }}
+        INPUT_RUN_ID: ${{ inputs.run-id }}
+      run: |
+        args=(--source "$INPUT_SOURCE" --output "$INPUT_STAGE_DIR")
+        if [ -n "$INPUT_RUN_ID" ]; then
+          args+=(--run-id "$INPUT_RUN_ID")
+        fi
+        uvx --from livingproof-results-github-actions livingproof-results-github-actions stage "${args[@]}"
+        echo "stage-dir=$INPUT_STAGE_DIR" >> "$GITHUB_OUTPUT"
+
+    - name: Upload results artifact
+      id: upload
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.stage.outputs.stage-dir }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: error
