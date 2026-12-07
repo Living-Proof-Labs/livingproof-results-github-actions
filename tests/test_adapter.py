@@ -142,3 +142,71 @@ def test_cross_origin_redirect_strips_authorization_header():
     )
     assert redirected is not None
     assert "Authorization" not in redirected.headers
+
+
+def test_list_and_load_workflow_artifacts(tmp_path):
+    run_id = "0193a8f0-0000-7000-8000-000000000001"
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr(f"runs/{run_id}/run.json", json.dumps({"id": run_id, "outcome": "PASS"}))
+    zip_bytes = buf.getvalue()
+
+    def fake_json_fetch(url, _token):
+        if "/actions/workflows?" in url:
+            return {
+                "workflows": [
+                    {"id": 101, "name": "Verify", "path": ".github/workflows/verify.yml"},
+                ]
+            }
+        if "/actions/workflows/101/runs?" in url:
+            return {
+                "workflow_runs": [
+                    {"id": 2002, "run_number": 12, "head_branch": "main", "head_sha": "abc"},
+                    {"id": 2001, "run_number": 11, "head_branch": "main", "head_sha": "def"},
+                ]
+            }
+        if "/actions/runs/2002/artifacts?" in url:
+            return {
+                "artifacts": [
+                    {"id": 502, "name": "fixture-results-2002-1", "expired": False},
+                    {"id": 500, "name": "junit-report", "expired": False},
+                ]
+            }
+        if "/actions/runs/2001/artifacts?" in url:
+            return {
+                "artifacts": [
+                    {"id": 501, "name": "fixture-results-2001-1", "expired": False},
+                ]
+            }
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    page = adapter.list_workflow_artifacts_page(
+        "Living-Proof-Labs",
+        "demo",
+        "Verify",
+        "tok",
+        name_prefix="fixture-results-",
+        json_fetcher=fake_json_fetch,
+    )
+    assert page.total == 2
+    assert [item["run_ref"] for item in page.items] == [
+        "Living-Proof-Labs/demo#502",
+        "Living-Proof-Labs/demo#501",
+    ]
+    assert page.items[0]["workflow_run_id"] == 2002
+
+    out_dir = tmp_path / "wf-out"
+    loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        out_dir,
+        "tok",
+        name_prefix="fixture-results-",
+        json_fetcher=fake_json_fetch,
+        zip_fetcher=lambda o, r, aid, _t: (
+            zip_bytes if (o, r, aid) == ("Living-Proof-Labs", "demo", "502") else b""
+        ),
+    )
+    assert loaded["runs"] == [run_id]
+    assert loaded["index"] == str(out_dir / "index.json")

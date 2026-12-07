@@ -101,6 +101,98 @@ def _github_get(url: str, token: str, *, accept: str) -> bytes:
         ) from None
 
 
+def _github_get_json(url: str, token: str) -> dict[str, Any]:
+    raw = _github_get(url, token, accept="application/vnd.github+json")
+    return json.loads(raw.decode("utf-8"))
+
+
+def resolve_workflow_id(
+    owner: str,
+    repo: str,
+    workflow: str,
+    token: str,
+    *,
+    json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
+) -> int:
+    """Resolve a workflow ID from a workflow filename (e.g. ``verify.yml``), name, or numeric ID."""
+    target = workflow.strip()
+    if not target:
+        raise ValueError("Workflow name or filename cannot be empty.")
+    fetch = json_fetcher or _github_get_json
+    url = f"https://api.github.com/repos/{owner}/{repo}/actions/workflows?per_page={MAX_PAGE_LIMIT}"
+    payload = fetch(url, token)
+    for wf in payload.get("workflows", []):
+        wf_id = wf.get("id")
+        wf_name = str(wf.get("name", ""))
+        wf_path = str(wf.get("path", ""))
+        wf_file = PurePosixPath(wf_path).name if wf_path else ""
+        if target in (str(wf_id), wf_name, wf_path, wf_file):
+            return int(wf_id)
+    raise FileNotFoundError(f"Workflow {target!r} was not found in {owner}/{repo}.")
+
+
+def list_workflow_artifacts_page(
+    owner: str,
+    repo: str,
+    workflow: str,
+    token: str,
+    *,
+    name_prefix: str | None = None,
+    include_expired: bool = False,
+    limit: int = DEFAULT_PAGE_LIMIT,
+    offset: int = 0,
+    json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
+) -> Page[dict[str, Any]]:
+    """List artifacts attached to historical runs of ``workflow`` in ``owner/repo``."""
+    valid_limit, valid_offset = store.validate_pagination(limit, offset)
+    fetch = json_fetcher or _github_get_json
+    workflow_id = resolve_workflow_id(owner, repo, workflow, token, json_fetcher=fetch)
+    runs_url = (
+        f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/"
+        f"{workflow_id}/runs?per_page={MAX_PAGE_LIMIT}"
+    )
+    runs_payload = fetch(runs_url, token)
+
+    filtered: list[dict[str, Any]] = []
+    for run in runs_payload.get("workflow_runs", []):
+        run_id = run.get("id")
+        artifacts_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/actions/runs/"
+            f"{run_id}/artifacts?per_page={MAX_PAGE_LIMIT}"
+        )
+        artifacts_payload = fetch(artifacts_url, token)
+        for item in artifacts_payload.get("artifacts", []):
+            if not include_expired and item.get("expired", False):
+                continue
+            name = str(item.get("name", ""))
+            if name_prefix and not name.startswith(name_prefix):
+                continue
+            artifact_id = item.get("id")
+            filtered.append(
+                {
+                    "id": artifact_id,
+                    "name": name,
+                    "run_ref": f"{owner}/{repo}#{artifact_id}",
+                    "workflow_run_id": run_id,
+                    "run_number": run.get("run_number"),
+                    "head_branch": run.get("head_branch"),
+                    "head_sha": run.get("head_sha"),
+                    "size_in_bytes": item.get("size_in_bytes"),
+                    "created_at": item.get("created_at"),
+                    "expires_at": item.get("expires_at"),
+                    "expired": bool(item.get("expired", False)),
+                }
+            )
+
+    items = filtered[valid_offset : valid_offset + valid_limit]
+    return Page(
+        items=items,
+        total=len(filtered),
+        limit=valid_limit,
+        offset=valid_offset,
+    )
+
+
 def list_artifacts_page(
     owner: str,
     repo: str,
@@ -118,8 +210,7 @@ def list_artifacts_page(
         payload = fetcher(owner, repo, token)
     else:
         url = f"https://api.github.com/repos/{owner}/{repo}/actions/artifacts?per_page={MAX_PAGE_LIMIT}"
-        raw = _github_get(url, token, accept="application/vnd.github+json")
-        payload = json.loads(raw.decode("utf-8"))
+        payload = _github_get_json(url, token)
 
     artifacts = payload.get("artifacts", [])
     filtered: list[dict[str, Any]] = []
@@ -251,3 +342,32 @@ def load_artifact(
             rid: str(store.run_index_path(output_dir, rid, must_exist=True)) for rid in loaded_ids
         },
     }
+
+
+def load_workflow_artifact(
+    owner: str,
+    repo: str,
+    workflow: str,
+    output_dir: Path,
+    token: str,
+    *,
+    name_prefix: str | None = None,
+    json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
+    zip_fetcher: Callable[[str, str, str, str], bytes] | None = None,
+) -> dict[str, Any]:
+    """Load the latest matching artifact from historical runs of ``workflow``."""
+    page = list_workflow_artifacts_page(
+        owner,
+        repo,
+        workflow,
+        token,
+        name_prefix=name_prefix,
+        limit=1,
+        offset=0,
+        json_fetcher=json_fetcher,
+    )
+    if not page.items:
+        raise FileNotFoundError(
+            f"No active artifacts found for workflow {workflow!r} in {owner}/{repo}."
+        )
+    return load_artifact(page.items[0]["run_ref"], output_dir, token, fetcher=zip_fetcher)

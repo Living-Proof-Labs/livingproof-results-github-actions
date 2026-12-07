@@ -110,3 +110,45 @@ def test_stage_and_list_cli(tmp_path, monkeypatch):
     )
     assert err_res.exit_code != 0
     assert "unavailable" in err_res.output
+
+
+def test_list_and_load_with_workflow_cli(tmp_path, monkeypatch):
+    from livingproof_results import Page
+
+    def fake_wf_list(owner, repo, workflow, token, **_kwargs):
+        assert (owner, repo, workflow, token) == ("Living-Proof-Labs", "demo", "verify.yml", "tok")
+        return Page(
+            items=[{"run_ref": "Living-Proof-Labs/demo#77", "name": "fixture-results-1"}],
+            total=1,
+            limit=20,
+            offset=0,
+        )
+
+    def fake_wf_load(owner, repo, workflow, output_dir, token, **_kwargs):
+        assert (owner, repo, workflow, token) == ("Living-Proof-Labs", "demo", "verify.yml", "tok")
+        return {
+            "index": str(output_dir / "index.json"),
+            "runs": [FIXTURE_RUN_ID],
+            "run_indexes": {},
+        }
+
+    monkeypatch.setattr(adapter, "list_workflow_artifacts_page", fake_wf_list)
+    monkeypatch.setattr(adapter, "load_workflow_artifact", fake_wf_load)
+
+    runner = CliRunner()
+    list_res = runner.invoke(
+        results_github_actions,
+        ["list", "Living-Proof-Labs/demo", "--workflow", "verify.yml"],
+        env={"GH_TOKEN": "tok"},
+    )
+    assert list_res.exit_code == 0, list_res.output
+    assert "Living-Proof-Labs/demo#77\tfixture-results-1" in list_res.output
+
+    out_dir = tmp_path / "out"
+    load_res = runner.invoke(
+        results_github_actions,
+        ["load", "Living-Proof-Labs/demo", "--workflow", "verify.yml", "--output", str(out_dir)],
+        env={"GH_TOKEN": "tok"},
+    )
+    assert load_res.exit_code == 0, load_res.output
+    assert load_res.output.strip() == str(out_dir / "index.json")

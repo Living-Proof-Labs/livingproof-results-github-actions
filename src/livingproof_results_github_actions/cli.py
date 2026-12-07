@@ -23,6 +23,12 @@ def results_github_actions() -> None:
 
 @results_github_actions.command("list")
 @click.argument("repo_ref")
+@click.option(
+    "--workflow",
+    "-w",
+    default=None,
+    help="Workflow name, filename (e.g. verify.yml), or ID to list historical run artifacts from.",
+)
 @click.option("--prefix", default=None, help="Filter artifacts by name prefix.")
 @click.option("--include-expired", is_flag=True, help="Include expired artifacts.")
 @click.option(
@@ -42,6 +48,7 @@ def results_github_actions() -> None:
 @click.option("--json", "as_json", is_flag=True, help="Output paginated JSON.")
 def list_command(
     repo_ref: str,
+    workflow: str | None,
     prefix: str | None,
     include_expired: bool,
     limit: int,
@@ -52,15 +59,27 @@ def list_command(
     token = _resolve_token()
     try:
         owner, repo = adapter.parse_owner_repo(repo_ref)
-        page = adapter.list_artifacts_page(
-            owner,
-            repo,
-            token,
-            name_prefix=prefix,
-            include_expired=include_expired,
-            limit=limit,
-            offset=offset,
-        )
+        if workflow is not None:
+            page = adapter.list_workflow_artifacts_page(
+                owner,
+                repo,
+                workflow,
+                token,
+                name_prefix=prefix,
+                include_expired=include_expired,
+                limit=limit,
+                offset=offset,
+            )
+        else:
+            page = adapter.list_artifacts_page(
+                owner,
+                repo,
+                token,
+                name_prefix=prefix,
+                include_expired=include_expired,
+                limit=limit,
+                offset=offset,
+            )
     except (FileNotFoundError, StoreUnavailableError, ValueError, TypeError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -109,7 +128,18 @@ def stage_command(
 
 
 @results_github_actions.command("load")
-@click.argument("run_ref")
+@click.argument("target")
+@click.option(
+    "--workflow",
+    "-w",
+    default=None,
+    help="Workflow name, filename (e.g. verify.yml), or ID when TARGET is owner/repo.",
+)
+@click.option(
+    "--prefix",
+    default=None,
+    help="Optional artifact name prefix when loading the latest run from --workflow.",
+)
 @click.option(
     "--output",
     "output_dir",
@@ -118,11 +148,28 @@ def stage_command(
     help="Target directory for the materialized canonical results folder.",
 )
 @click.option("--json", "as_json", is_flag=True, help="Output index path and run metadata as JSON.")
-def load_command(run_ref: str, output_dir: Path, as_json: bool) -> None:
-    """Download RUN_REF (owner/repo#artifact_id) into OUTPUT and print its index.json path."""
+def load_command(
+    target: str,
+    workflow: str | None,
+    prefix: str | None,
+    output_dir: Path,
+    as_json: bool,
+) -> None:
+    """Download TARGET (owner/repo#artifact_id, or owner/repo with --workflow) into OUTPUT."""
     token = _resolve_token()
     try:
-        result = adapter.load_artifact(run_ref, output_dir, token)
+        if workflow is not None:
+            owner, repo = adapter.parse_owner_repo(target)
+            result = adapter.load_workflow_artifact(
+                owner,
+                repo,
+                workflow,
+                output_dir,
+                token,
+                name_prefix=prefix,
+            )
+        else:
+            result = adapter.load_artifact(target, output_dir, token)
     except (FileNotFoundError, StoreUnavailableError, ValueError, TypeError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
 
