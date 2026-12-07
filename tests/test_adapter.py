@@ -1,12 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-import json
 import zipfile
 from io import BytesIO
 from urllib.error import HTTPError, URLError
 
 import pytest
-from livingproof_results import StoreUnavailableError, store
+from livingproof_results import MAX_PAGE_LIMIT, StoreUnavailableError, list_runs
+from livingproof_results.cli import results as results_cli
 
+from conftest import (
+    FIXTURE_RUN_ID,
+    FIXTURE_STORE,
+    ROOT,
+    make_run,
+    snapshot,
+    zip_tree,
+)
 from livingproof_results_github_actions import adapter
 
 
@@ -35,49 +43,220 @@ def test_rejects_invalid_run_ref(bad_ref):
         adapter.parse_run_ref(bad_ref)
 
 
-def test_rejects_path_traversal_in_zip(tmp_path):
-    buf = BytesIO()
-    with zipfile.ZipFile(buf, "w") as archive:
-        archive.writestr("../escape.json", "{}")
-    with pytest.raises(ValueError, match="Unsafe archive entry path"):
-        adapter.materialize_results_zip(buf.getvalue(), tmp_path)
+def test_adapter_uses_only_the_public_results_api():
+    """No private ``livingproof_results.store`` names: only names the package exports."""
+    import ast
+
+    import livingproof_results
+
+    exported = set(livingproof_results.__all__)
+    for source in sorted((ROOT / "src").rglob("*.py")):
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("livingproof_results."), (source, node.module)
+                if node.module == "livingproof_results":
+                    private = {a.name for a in node.names} - exported
+                    assert not private, (source, private)
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("livingproof_results."), (source, alias.name)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                assert node.value.id != "store", (source, node.lineno)
 
 
-def test_stage_and_materialize_roundtrip_with_payload_files(tmp_path):
-    source_dir = tmp_path / "source"
-    run_id = "0193a8f0-0000-7000-8000-000000000001"
-    store.save_run(source_dir, run_id, {"id": run_id, "outcome": "PASS"})
-    media = tmp_path / "cam.mp4"
-    media.write_bytes(b"\x00\x01video")
-    store.save_file(source_dir, run_id, media, "media/cam.mp4")
-
+def test_stage_then_load_roundtrips_golden_run_byte_for_byte_and_verifies(tmp_path):
     stage_dir = tmp_path / "stage"
-    adapter.stage_results(source_dir, stage_dir)
-    assert (stage_dir / "index.json").is_file()
-    assert (stage_dir / "runs" / run_id / "run.json").is_file()
-    assert (stage_dir / "runs" / run_id / "media" / "cam.mp4").read_bytes() == b"\x00\x01video"
+    adapter.stage_results(FIXTURE_STORE, stage_dir)
+    assert snapshot(stage_dir) == snapshot(FIXTURE_STORE)
 
-    # Zip the staged folder just like actions/upload-artifact does
-    buf = BytesIO()
-    with zipfile.ZipFile(buf, "w") as archive:
-        for path in sorted(stage_dir.rglob("*")):
-            if path.is_file():
-                archive.write(path, path.relative_to(stage_dir).as_posix())
-
-    restored_dir = tmp_path / "restored"
+    out_dir = tmp_path / "out"
     result = adapter.load_artifact(
         "Living-Proof-Labs/demo#99",
-        restored_dir,
+        out_dir,
         "token-123",
-        fetcher=lambda _o, _r, _a, _t: buf.getvalue(),
+        fetcher=lambda _o, _r, _a, _t: zip_tree(stage_dir),
     )
-    assert result["runs"] == [run_id]
-    assert result["index"] == str(restored_dir / "index.json")
-    assert (restored_dir / "runs" / run_id / "media" / "cam.mp4").read_bytes() == b"\x00\x01video"
-    run_idx = json.loads(
-        (restored_dir / "runs" / run_id / "index.json").read_text(encoding="utf-8")
-    )
-    assert run_idx == {"id": run_id, "run": "run.json", "files": ["media/cam.mp4"]}
+    assert result["runs"] == [FIXTURE_RUN_ID]
+    assert result["index"] == str(out_dir / "index.json")
+    assert result["manifests"] == {
+        FIXTURE_RUN_ID: str(out_dir / "runs" / FIXTURE_RUN_ID / "run.json")
+    }
+    assert snapshot(out_dir) == snapshot(FIXTURE_STORE)
+
+    from click.testing import CliRunner
+
+    verified = CliRunner().invoke(results_cli, ["verify", str(out_dir / "runs" / FIXTURE_RUN_ID)])
+    assert verified.exit_code == 0, verified.output
+    assert verified.output.strip() == FIXTURE_RUN_ID
+
+
+def test_stage_lists_every_page_of_runs(tmp_path):
+    source = tmp_path / "source"
+    from livingproof_results import save_run
+
+    ids = set()
+    for n in range(MAX_PAGE_LIMIT + 5):
+        ids.add(make_run(tmp_path / f"run-{n}", f"payload-{n}".encode()))
+        save_run(source, tmp_path / f"run-{n}")
+    assert len(list_runs(source, limit=MAX_PAGE_LIMIT)) == MAX_PAGE_LIMIT
+
+    adapter.stage_results(source, tmp_path / "stage")
+    staged = {path.name for path in (tmp_path / "stage" / "runs").iterdir()}
+    assert staged == ids
+
+
+def test_stage_single_run_id_and_unknown_id(tmp_path):
+    source = tmp_path / "source"
+    from livingproof_results import save_run
+
+    first = make_run(tmp_path / "a", b"a")
+    second = make_run(tmp_path / "b", b"b")
+    save_run(source, tmp_path / "a")
+    save_run(source, tmp_path / "b")
+
+    adapter.stage_results(source, tmp_path / "stage", run_id=second)
+    assert [p.name for p in (tmp_path / "stage" / "runs").iterdir()] == [second]
+    assert first != second
+    with pytest.raises(FileNotFoundError):
+        adapter.stage_results(
+            source, tmp_path / "stage2", run_id="0193a8f0-0000-7000-8000-0000000000ff"
+        )
+    assert not (tmp_path / "stage2").exists()
+
+
+def test_stage_refuses_a_corrupt_source_run_and_leaves_stage_untouched(tmp_path):
+    source = tmp_path / "source"
+    from livingproof_results import RunVerificationError, save_run
+
+    make_run(tmp_path / "good", b"good")
+    make_run(tmp_path / "bad", b"bad")
+    save_run(source, tmp_path / "good")
+    bad_id = save_run(source, tmp_path / "bad").name
+    (source / "runs" / bad_id / "media" / "evidence.bin").write_bytes(b"tampered")
+
+    stage_dir = tmp_path / "stage"
+    with pytest.raises(RunVerificationError, match="sha256 mismatch"):
+        adapter.stage_results(source, stage_dir)
+    assert snapshot(stage_dir) == {}
+
+
+def _fixture_entries(archive_bytes: bytes) -> dict[str, bytes]:
+    with zipfile.ZipFile(BytesIO(archive_bytes)) as archive:
+        return {info.filename: archive.read(info) for info in archive.infolist()}
+
+
+def _zip(entries: dict[str, bytes]) -> bytes:
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return buf.getvalue()
+
+
+def _tampered(entries):
+    return {**entries, f"runs/{FIXTURE_RUN_ID}/media/sample.txt": b"tampered"}
+
+
+def _missing(entries):
+    return {k: v for k, v in entries.items() if not k.endswith("sample.txt")}
+
+
+def _unlisted(entries):
+    return {**entries, f"runs/{FIXTURE_RUN_ID}/media/extra.txt": b"unlisted"}
+
+
+def _run_json_edited(entries):
+    key = f"runs/{FIXTURE_RUN_ID}/run.json"
+    return {**entries, key: entries[key].replace(b"PASS", b"FAIL", 1) + b" "}
+
+
+def _wrong_folder_name(entries):
+    return {
+        k.replace(FIXTURE_RUN_ID, "0193a8f0-0000-7000-8000-000000000002"): v
+        for k, v in entries.items()
+    }
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (_tampered, "sha256 mismatch"),
+        (_missing, "missing file"),
+        (_unlisted, "unlisted file"),
+        (_wrong_folder_name, "holds run"),
+    ],
+)
+def test_refuses_a_bad_archive_and_leaves_the_output_store_unchanged(
+    tmp_path, fixture_archive, mutate, message
+):
+    from livingproof_results import save_run
+
+    existing = tmp_path / "existing"
+    other = make_run(tmp_path / "other", b"other")
+    save_run(existing, tmp_path / "other")
+    before = snapshot(existing)
+
+    with pytest.raises(ValueError, match=message):
+        adapter.materialize_results_zip(_zip(mutate(_fixture_entries(fixture_archive))), existing)
+    assert snapshot(existing) == before
+    assert other in {e["id"] for e in list_runs(existing)}
+
+    fresh = tmp_path / "fresh"
+    with pytest.raises(ValueError, match=message):
+        adapter.materialize_results_zip(_zip(mutate(_fixture_entries(fixture_archive))), fresh)
+    assert not fresh.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        f"runs/{FIXTURE_RUN_ID}/../../escape.txt",
+        f"/runs/{FIXTURE_RUN_ID}/media/abs.txt",
+        f"runs/{FIXTURE_RUN_ID}/media\\win.txt",
+        f"runs/{FIXTURE_RUN_ID}//media/double.txt",
+        "../escape.json",
+    ],
+)
+def test_refuses_an_unsafe_archive_path_and_leaves_the_output_untouched(
+    tmp_path, fixture_archive, bad_name
+):
+    entries = {**_fixture_entries(fixture_archive), bad_name: b"x"}
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="Unsafe archive entry path"):
+        adapter.materialize_results_zip(_zip(entries), out)
+    assert not out.exists()
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_refuses_a_symlink_entry(tmp_path, fixture_archive):
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for name, content in _fixture_entries(fixture_archive).items():
+            archive.writestr(name, content)
+        link = zipfile.ZipInfo(f"runs/{FIXTURE_RUN_ID}/media/link.txt")
+        link.create_system = 3
+        link.external_attr = 0o120777 << 16
+        archive.writestr(link, "/etc/passwd")
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="Unsafe archive entry path"):
+        adapter.materialize_results_zip(buf.getvalue(), out)
+    assert not out.exists()
+
+
+def test_refuses_an_archive_with_no_runs(tmp_path):
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="no runs"):
+        adapter.materialize_results_zip(_zip({"index.json": b"{}"}), out)
+    assert not out.exists()
+
+
+def test_repeating_a_load_is_a_no_op(tmp_path, fixture_archive):
+    out = tmp_path / "out"
+    adapter.materialize_results_zip(fixture_archive, out)
+    first = snapshot(out)
+    adapter.materialize_results_zip(fixture_archive, out)
+    assert snapshot(out) == first
 
 
 def test_list_artifacts_pagination_and_filtering():
@@ -144,12 +323,8 @@ def test_cross_origin_redirect_strips_authorization_header():
     assert "Authorization" not in redirected.headers
 
 
-def test_list_and_load_workflow_artifacts(tmp_path):
-    run_id = "0193a8f0-0000-7000-8000-000000000001"
-    buf = BytesIO()
-    with zipfile.ZipFile(buf, "w") as archive:
-        archive.writestr(f"runs/{run_id}/run.json", json.dumps({"id": run_id, "outcome": "PASS"}))
-    zip_bytes = buf.getvalue()
+def test_list_and_load_workflow_artifacts(tmp_path, fixture_archive):
+    zip_bytes = fixture_archive
 
     def fake_json_fetch(url, _token):
         if "/actions/workflows?" in url:
@@ -208,5 +383,23 @@ def test_list_and_load_workflow_artifacts(tmp_path):
             zip_bytes if (o, r, aid) == ("Living-Proof-Labs", "demo", "502") else b""
         ),
     )
-    assert loaded["runs"] == [run_id]
+    assert loaded["runs"] == [FIXTURE_RUN_ID]
     assert loaded["index"] == str(out_dir / "index.json")
+
+
+def test_a_bad_run_later_in_the_archive_stops_the_earlier_runs_being_saved(tmp_path):
+    first = make_run(tmp_path / "a", b"a", run_id="0193a8f0-0000-7000-8000-00000000000a")
+    second = make_run(tmp_path / "b", b"b", run_id="0193a8f0-0000-7000-8000-00000000000b")
+    (tmp_path / "b" / "media" / "evidence.bin").write_bytes(b"tampered")
+    entries = {
+        f"runs/{run_id}/{path.relative_to(tmp_path / folder).as_posix()}": path.read_bytes()
+        for run_id, folder in ((first, "a"), (second, "b"))
+        for path in (tmp_path / folder).rglob("*")
+        if path.is_file()
+    }
+    assert len(entries) == 4
+
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        adapter.materialize_results_zip(_zip(entries), out)
+    assert not out.exists()

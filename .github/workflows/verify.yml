@@ -100,9 +100,8 @@ jobs:
           test "$INDEX_PATH" = "${{ runner.temp }}/loaded-fixture-results/index.json"
           test -f "$INDEX_PATH"
           test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/run.json"
-          test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/index.json"
           test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/media/sample.txt"
-          uv run --locked --no-sync --no-python-downloads livingproof-results index show 0193a8f0-0000-7000-8000-000000000001 --store "${{ runner.temp }}/loaded-fixture-results"
+          uv run --locked --no-sync --no-python-downloads livingproof-results verify "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001"
   release-candidate:
     if: github.event_name == 'pull_request' && github.base_ref == 'main'
     permissions:

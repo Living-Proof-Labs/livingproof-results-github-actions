@@ -45,3 +45,75 @@ def test_clean_wheel_install_and_help(tmp_path):
         [str(cli_bin), "load", "--help"], capture_output=True, text=True, check=True
     )
     assert "--output" in load_help.stdout
+
+
+def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_path):
+    """Install the built wheel's own requirements at their ``>=`` floors and use the CLI."""
+    import re
+    from importlib.metadata import PathDistribution
+    from zipfile import ZipFile
+
+    dist_dir = tmp_path / "dist"
+    subprocess.run(
+        [sys.executable, "-m", "build", "--wheel", "--no-isolation", "--outdir", str(dist_dir)],
+        cwd=ROOT,
+        check=True,
+    )
+    (wheel,) = dist_dir.glob("livingproof_results_github_actions-*.whl")
+    with ZipFile(wheel) as archive:
+        archive.extractall(tmp_path / "unpacked")
+    (dist_info,) = (tmp_path / "unpacked").glob("*.dist-info")
+    requirements = list(PathDistribution(dist_info).requires or [])
+    floors = {}
+    for requirement in requirements:
+        match = re.fullmatch(r"([A-Za-z0-9_.-]+)>=([0-9][0-9.]*)", requirement)
+        assert match, f"expected a plain '>=' floor, got {requirement!r}"
+        floors[match.group(1)] = match.group(2)
+    assert "livingproof-results" in floors
+
+    venv_dir = tmp_path / "venv"
+    subprocess.run(["uv", "venv", "--python", sys.executable, str(venv_dir)], check=True)
+    bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    python = bin_dir / "python"
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            str(python),
+            "--no-cache",
+            "--resolution",
+            "lowest-direct",
+            *requirements,
+            str(wheel),
+        ],
+        check=True,
+    )
+    installed = subprocess.run(
+        [
+            str(python),
+            "-c",
+            "from importlib.metadata import version; print(version('livingproof-results'))",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert installed == floors["livingproof-results"]
+
+    cli = [str(bin_dir / "livingproof-results-github-actions")]
+    stage_dir = tmp_path / "stage"
+    subprocess.run(
+        [*cli, "stage", "--source", str(ROOT / "fixtures" / "local"), "--output", str(stage_dir)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    run_dir = stage_dir / "runs" / "0193a8f0-0000-7000-8000-000000000001"
+    verified = subprocess.run(  # noqa: PLW1510
+        [str(bin_dir / "livingproof-results"), "verify", str(run_dir)],
+        capture_output=True,
+        text=True,
+    )
+    assert verified.returncode == 0, verified.stderr
