@@ -30,6 +30,27 @@ jobs:
         run: |
           task setup
           task verify
+      - name: Exercise composite action with test fixtures
+        id: fixture_action
+        uses: ./
+        with:
+          source: fixtures/local
+          artifact-name: fixture-results-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: '1'
+          package-source: ${{ github.workspace }}
+      - name: Download staged fixture artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ steps.fixture_action.outputs.artifact-name }}
+          path: ${{ runner.temp }}/downloaded-fixture-results
+      - name: Verify downloaded fixture results layout
+        run: |
+          test -f "${{ runner.temp }}/downloaded-fixture-results/index.json"
+          test -f "${{ runner.temp }}/downloaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/run.json"
+          test -f "${{ runner.temp }}/downloaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/index.json"
+          test -f "${{ runner.temp }}/downloaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/media/sample.txt"
+          uv run --locked --no-sync --no-python-downloads livingproof-results list --store "${{ runner.temp }}/downloaded-fixture-results" --json
+          uv run --locked --no-sync --no-python-downloads livingproof-results index show 0193a8f0-0000-7000-8000-000000000001 --store "${{ runner.temp }}/downloaded-fixture-results"
       - name: Publish test results
         id: report
         if: ${{ !cancelled() && hashFiles('artifacts/tests.xml') != '' }}
