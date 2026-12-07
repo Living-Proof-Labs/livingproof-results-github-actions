@@ -5,6 +5,7 @@ import json
 import re
 import stat
 import tempfile
+import warnings
 import zipfile
 from collections.abc import Callable
 from io import BytesIO
@@ -17,10 +18,12 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from livingproof_results import (
     DEFAULT_PAGE_LIMIT,
     MAX_PAGE_LIMIT,
+    CorruptRunWarning,
     Page,
     StoreUnavailableError,
     list_runs,
     load_run,
+    open_stored_run,
     rebuild_index,
     save_run,
     verify_run,
@@ -266,7 +269,14 @@ def download_artifact_zip(owner: str, repo: str, artifact_id: str, token: str) -
 
 
 def _stored_run_ids(source_dir: Path) -> list[str]:
-    """Return every run id listed by the store's ``index.json``, across all pages."""
+    """Rebuild the store's ``index.json`` from ``runs/``, then return every run id it lists.
+
+    The index is derived, so a stale one is rebuilt rather than trusted. A run whose
+    ``run.json`` cannot be read is an error here, not a silently skipped run.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", CorruptRunWarning)
+        rebuild_index(source_dir)
     ids: list[str] = []
     offset = 0
     while True:
@@ -277,6 +287,32 @@ def _stored_run_ids(source_dir: Path) -> list[str]:
         offset += MAX_PAGE_LIMIT
 
 
+def _save_all_or_none(store_dir: Path, folders: list[Path]) -> list[Path]:
+    """Check the whole batch before saving any run, then ``save_run`` each folder.
+
+    Every folder must verify, hold the run its folder name says, appear once, and not
+    collide with a different run already stored under the same id. Only then is anything
+    saved, so a refused batch leaves ``store_dir`` unchanged.
+    """
+    seen: set[str] = set()
+    for folder in folders:
+        run = verify_run(folder)
+        if run.id != folder.name:
+            raise ValueError(f"Run folder {folder.name!r} holds run {run.id!r} in run.json.")
+        if run.id in seen:
+            raise ValueError(f"Run {run.id!r} appears more than once in this batch.")
+        seen.add(run.id)
+        try:
+            stored = open_stored_run(store_dir, run.id)
+        except FileNotFoundError:
+            continue
+        if (stored.folder / "run.json").read_bytes() != (folder / "run.json").read_bytes():
+            raise FileExistsError(
+                f"A different run {run.id!r} is already stored at {stored.folder}."
+            )
+    return [save_run(store_dir, folder) for folder in folders]
+
+
 def stage_results(
     source_dir: Path,
     stage_dir: Path,
@@ -285,8 +321,8 @@ def stage_results(
 ) -> Path:
     """Stage whole run folders from ``source_dir`` into ``stage_dir`` for artifact upload.
 
-    Every run is loaded with ``load_run`` (which verifies it) before anything is saved, so a
-    run that fails verification leaves ``stage_dir`` untouched.
+    Every run is loaded with ``load_run`` (which verifies it) and the whole batch is checked
+    before anything is saved, so a refused stage leaves ``stage_dir`` untouched.
     """
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Source results directory does not exist: {source_dir}")
@@ -296,9 +332,10 @@ def stage_results(
         raise FileNotFoundError(f"No runs found in {source_dir / 'runs'}.")
 
     with tempfile.TemporaryDirectory() as tmp_dir:
-        folders = [load_run(source_dir, rid, Path(tmp_dir) / rid) for rid in run_ids]
-        for folder in folders:
-            save_run(stage_dir, folder)
+        folders = [
+            load_run(source_dir, rid, Path(tmp_dir) / str(n) / rid) for n, rid in enumerate(run_ids)
+        ]
+        _save_all_or_none(stage_dir, folders)
     return stage_dir
 
 
@@ -334,19 +371,16 @@ def _extract_run_folders(archive_bytes: bytes, root: Path) -> list[Path]:
 def materialize_results_zip(archive_bytes: bytes, output_dir: Path) -> list[Path]:
     """Save every ``runs/<id>/`` folder in the archive into ``output_dir`` with ``save_run``.
 
-    All runs are verified (``run.json`` schema, safe paths, every SHA-256, no unlisted files)
-    before the first one is saved, so a bad archive leaves ``output_dir`` unchanged.
+    The whole batch is checked first (``run.json`` schema, safe paths, every SHA-256, no
+    unlisted files, folder name, duplicates and id collisions with ``output_dir``), so a bad
+    archive leaves ``output_dir`` unchanged.
     Returns the stored run folders, sorted by id.
     """
     with tempfile.TemporaryDirectory() as tmp_dir:
         folders = _extract_run_folders(archive_bytes, Path(tmp_dir))
         if not folders:
             raise ValueError("Artifact archive contained no runs/<id>/run.json entries.")
-        for folder in folders:
-            run = verify_run(folder)
-            if run.id != folder.name:
-                raise ValueError(f"Run folder {folder.name!r} holds run {run.id!r} in run.json.")
-        return [save_run(output_dir, folder) for folder in folders]
+        return _save_all_or_none(output_dir, folders)
 
 
 def load_artifact(

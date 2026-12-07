@@ -1,10 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 import zipfile
 from io import BytesIO
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 import pytest
-from livingproof_results import MAX_PAGE_LIMIT, StoreUnavailableError, list_runs
+from livingproof_results import (
+    MAX_PAGE_LIMIT,
+    CorruptRunWarning,
+    StoreUnavailableError,
+    list_runs,
+)
 from livingproof_results.cli import results as results_cli
 
 from conftest import (
@@ -16,6 +23,9 @@ from conftest import (
     zip_tree,
 )
 from livingproof_results_github_actions import adapter
+
+ID_A = "0193a8f0-0000-7000-8000-00000000000a"
+ID_B = "0193a8f0-0000-7000-8000-00000000000b"
 
 
 def test_parse_owner_repo():
@@ -129,16 +139,106 @@ def test_stage_refuses_a_corrupt_source_run_and_leaves_stage_untouched(tmp_path)
     source = tmp_path / "source"
     from livingproof_results import RunVerificationError, save_run
 
-    make_run(tmp_path / "good", b"good")
-    make_run(tmp_path / "bad", b"bad")
+    make_run(tmp_path / "good", b"good", run_id=ID_A)
+    make_run(tmp_path / "bad", b"bad", run_id=ID_B)
     save_run(source, tmp_path / "good")
-    bad_id = save_run(source, tmp_path / "bad").name
-    (source / "runs" / bad_id / "media" / "evidence.bin").write_bytes(b"tampered")
+    save_run(source, tmp_path / "bad")
+    (source / "runs" / ID_B / "media" / "evidence.bin").write_bytes(b"tampered")
 
     stage_dir = tmp_path / "stage"
     with pytest.raises(RunVerificationError, match="sha256 mismatch"):
         adapter.stage_results(source, stage_dir)
     assert snapshot(stage_dir) == {}
+
+
+def _store_with_a_and_b(tmp_path: Path, b_payload: bytes) -> Path:
+    from livingproof_results import save_run
+
+    store_dir = tmp_path / f"store-{b_payload.decode()}"
+    make_run(tmp_path / f"a-{b_payload.decode()}", b"a", run_id=ID_A)
+    make_run(tmp_path / f"b-{b_payload.decode()}", b_payload, run_id=ID_B)
+    save_run(store_dir, tmp_path / f"a-{b_payload.decode()}")
+    save_run(store_dir, tmp_path / f"b-{b_payload.decode()}")
+    return store_dir
+
+
+def _destination_holding_a_different_b(tmp_path: Path) -> Path:
+    from livingproof_results import save_run
+
+    destination = tmp_path / "destination"
+    make_run(tmp_path / "other-b", b"a different run with the same id", run_id=ID_B)
+    save_run(destination, tmp_path / "other-b")
+    return destination
+
+
+def test_stage_refuses_an_id_collision_before_saving_any_run(tmp_path):
+    source = _store_with_a_and_b(tmp_path, b"b")
+    destination = _destination_holding_a_different_b(tmp_path)
+    before = snapshot(destination)
+
+    with pytest.raises(FileExistsError, match="different run"):
+        adapter.stage_results(source, destination)
+    assert snapshot(destination) == before
+
+
+def test_load_refuses_an_id_collision_before_saving_any_run(tmp_path):
+    source = _store_with_a_and_b(tmp_path, b"b")
+    archive = zip_tree(source)
+    destination = _destination_holding_a_different_b(tmp_path)
+    before = snapshot(destination)
+
+    with pytest.raises(FileExistsError, match="different run"):
+        adapter.materialize_results_zip(archive, destination)
+    assert snapshot(destination) == before
+
+
+def test_a_batch_holding_the_same_id_twice_saves_nothing(tmp_path):
+    make_run(tmp_path / "first" / ID_B, b"one", run_id=ID_B)
+    make_run(tmp_path / "second" / ID_B, b"two", run_id=ID_B)
+    make_run(tmp_path / "zero" / ID_A, b"a", run_id=ID_A)
+    folders = [tmp_path / "zero" / ID_A, tmp_path / "first" / ID_B, tmp_path / "second" / ID_B]
+
+    destination = tmp_path / "destination"
+    with pytest.raises(ValueError, match="more than once"):
+        adapter._save_all_or_none(destination, folders)
+    assert not destination.exists()
+
+
+def test_stage_rebuilds_a_stale_index_instead_of_skipping_runs(tmp_path):
+    source = _store_with_a_and_b(tmp_path, b"b")
+    index = source / "index.json"
+    stale = json.loads(index.read_text(encoding="utf-8"))
+    stale["runs"] = [entry for entry in stale["runs"] if entry["id"] == ID_A]
+    index.write_text(json.dumps(stale), encoding="utf-8")
+
+    adapter.stage_results(source, tmp_path / "stage")
+    assert sorted(p.name for p in (tmp_path / "stage" / "runs").iterdir()) == [ID_A, ID_B]
+
+
+def test_stage_fails_on_an_unreadable_source_run_instead_of_skipping_it(tmp_path):
+    source = _store_with_a_and_b(tmp_path, b"b")
+    (source / "runs" / ID_B / "run.json").write_text("{not json", encoding="utf-8")
+
+    stage_dir = tmp_path / "stage"
+    with pytest.raises(CorruptRunWarning):
+        adapter.stage_results(source, stage_dir)
+    assert snapshot(stage_dir) == {}
+
+
+def test_refuses_a_duplicate_archive_entry(tmp_path, fixture_archive):
+    import warnings
+
+    buf = BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with zipfile.ZipFile(buf, "w") as archive:
+            for name, content in _fixture_entries(fixture_archive).items():
+                archive.writestr(name, content)
+            archive.writestr(f"runs/{FIXTURE_RUN_ID}/media/sample.txt", b"second copy")
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="Duplicate archive entry"):
+        adapter.materialize_results_zip(buf.getvalue(), out)
+    assert not out.exists()
 
 
 def _fixture_entries(archive_bytes: bytes) -> dict[str, bytes]:

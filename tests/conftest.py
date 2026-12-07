@@ -13,6 +13,7 @@ FIXTURE_RUN_ID = "0193a8f0-0000-7000-8000-000000000001"
 
 def make_run(folder: Path, payload: bytes = b"evidence", *, run_id: str | None = None) -> str:
     """Write a valid run folder (run.json plus one evidence file) and return its id."""
+    folder.parent.mkdir(parents=True, exist_ok=True)
     source = folder.parent / f"{folder.name}-evidence.bin"
     source.write_bytes(payload)
     writer = RunWriter(folder, run_id=run_id)

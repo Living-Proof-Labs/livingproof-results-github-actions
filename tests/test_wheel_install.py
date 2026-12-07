@@ -138,7 +138,25 @@ def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_pat
         capture_output=True,
         text=True,
     )
-    run_dir = stage_dir / "runs" / "0193a8f0-0000-7000-8000-000000000001"
+    loaded_dir = tmp_path / "loaded"
+    load_script = (
+        "import io, sys, zipfile; from pathlib import Path; "
+        "from livingproof_results_github_actions.adapter import load_artifact; "
+        "stage = Path(sys.argv[1]); buf = io.BytesIO(); "
+        "z = zipfile.ZipFile(buf, 'w'); "
+        "[z.write(p, p.relative_to(stage).as_posix()) for p in sorted(stage.rglob('*')) "
+        "if p.is_file()]; z.close(); "
+        "print(load_artifact('o/r#1', Path(sys.argv[2]), 't', "
+        "fetcher=lambda *_: buf.getvalue())['runs'])"
+    )
+    loaded = subprocess.run(
+        [str(python), "-c", load_script, str(stage_dir), str(loaded_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert loaded.returncode == 0, loaded.stderr
+    run_dir = loaded_dir / "runs" / "0193a8f0-0000-7000-8000-000000000001"
     verified = subprocess.run(  # noqa: PLW1510
         [str(bin_dir / "livingproof-results"), "verify", str(run_dir)],
         capture_output=True,
