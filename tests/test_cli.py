@@ -2,8 +2,10 @@
 import json
 import zipfile
 from io import BytesIO
+from pathlib import Path
 
 from click.testing import CliRunner
+from livingproof_results import StoreUnavailableError, store
 
 from livingproof_results_github_actions import adapter
 from livingproof_results_github_actions.cli import results_github_actions
@@ -15,7 +17,7 @@ def _artifact_zip_bytes() -> bytes:
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w") as archive:
         archive.writestr(
-            f"runs/{FIXTURE_RUN_ID}.json",
+            f"runs/{FIXTURE_RUN_ID}/run.json",
             json.dumps(
                 {
                     "id": FIXTURE_RUN_ID,
@@ -25,17 +27,22 @@ def _artifact_zip_bytes() -> bytes:
                 }
             ),
         )
+        archive.writestr(
+            f"runs/{FIXTURE_RUN_ID}/media/camera.mp4",
+            b"mp4-bytes",
+        )
     return buf.getvalue()
 
 
-def test_help_lists_load_subcommand():
+def test_help_lists_subcommands():
     runner = CliRunner()
     res = runner.invoke(results_github_actions, ["--help"])
     assert res.exit_code == 0
-    assert "load" in res.output
+    for name in ("list", "stage", "load"):
+        assert name in res.output
 
 
-def test_load_materializes_results_folder_without_logging_token(tmp_path, monkeypatch):
+def test_load_materializes_results_folder_and_returns_index_path(tmp_path, monkeypatch):
     secret = "ghp_super_secret_token_value"
     zip_bytes = _artifact_zip_bytes()
 
@@ -53,10 +60,17 @@ def test_load_materializes_results_folder_without_logging_token(tmp_path, monkey
     )
     assert res.exit_code == 0, res.output
     assert secret not in res.output
-    assert res.output.splitlines() == [FIXTURE_RUN_ID]
-    assert (out_dir / "runs" / f"{FIXTURE_RUN_ID}.json").is_file()
-    index = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
+    returned_index = Path(res.output.strip())
+    assert returned_index == out_dir / "index.json"
+    assert returned_index.is_file()
+    assert (out_dir / "runs" / FIXTURE_RUN_ID / "run.json").is_file()
+    assert (out_dir / "runs" / FIXTURE_RUN_ID / "media" / "camera.mp4").read_bytes() == b"mp4-bytes"
+    index = json.loads(returned_index.read_text(encoding="utf-8"))
     assert [entry["id"] for entry in index["runs"]] == [FIXTURE_RUN_ID]
+    run_index = json.loads(
+        (out_dir / "runs" / FIXTURE_RUN_ID / "index.json").read_text(encoding="utf-8")
+    )
+    assert run_index["files"] == ["media/camera.mp4"]
 
 
 def test_load_missing_token_fails_without_secret_leak(tmp_path):
@@ -68,3 +82,31 @@ def test_load_missing_token_fails_without_secret_leak(tmp_path):
     )
     assert res.exit_code != 0
     assert "Missing GitHub credentials" in res.output
+
+
+def test_stage_and_list_cli(tmp_path, monkeypatch):
+    runner = CliRunner()
+    src_dir = tmp_path / "src-store"
+    store.save_run(src_dir, FIXTURE_RUN_ID, {"id": FIXTURE_RUN_ID})
+    stage_dir = tmp_path / "staged"
+
+    stage_res = runner.invoke(
+        results_github_actions,
+        ["stage", "--source", str(src_dir), "--output", str(stage_dir), "--json"],
+    )
+    assert stage_res.exit_code == 0, stage_res.output
+    assert Path(json.loads(stage_res.output)["index"]).is_file()
+
+    def fake_list_page(owner, repo, token, **_kwargs):
+        raise StoreUnavailableError(
+            "GitHub Actions API temporarily unavailable (HTTP 503); retry later."
+        )
+
+    monkeypatch.setattr(adapter, "list_artifacts_page", fake_list_page)
+    err_res = runner.invoke(
+        results_github_actions,
+        ["list", "Living-Proof-Labs/demo"],
+        env={"GH_TOKEN": "tok"},
+    )
+    assert err_res.exit_code != 0
+    assert "unavailable" in err_res.output

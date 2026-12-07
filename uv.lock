@@ -73,10 +73,23 @@ wheels = [
 ]
 
 [[package]]
+name = "livingproof-results"
+version = "1.6.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "click" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f7/03/c73e4a33ae413f1eca7b8766891c52d238f08dde4c097a1db0959ded7c61/livingproof_results-1.6.0.tar.gz", hash = "sha256:e0ff8d722dac1fed45a156c493221fc89320900b2e9b82453a99f74fffa705b7", size = 29274, upload-time = "2026-12-07T09:54:55.621Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ed/a5/a3433264d560e512d8c3cfaa1e61625ddac590b4ced6e2700e8aa1e04fe1/livingproof_results-1.6.0-py3-none-any.whl", hash = "sha256:02457b35722501cd6ebc171cf551e4fd0b4a08db3abf3d8fcebb8f2d440a90a0", size = 11297, upload-time = "2026-12-07T09:54:54.694Z" },
+]
+
+[[package]]
 name = "livingproof-results-github-actions"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
+    { name = "livingproof-results" },
 ]
 
 [package.dev-dependencies]
@@ -89,7 +102,10 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "click", specifier = ">=8.1" }]
+requires-dist = [
+    { name = "click", specifier = ">=8.1" },
+    { name = "livingproof-results", specifier = ">=1.6.0" },
+]
 
 [package.metadata.requires-dev]
 dev = [

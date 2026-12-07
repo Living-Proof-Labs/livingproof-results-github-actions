@@ -1,19 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Retrieve a GitHub Actions artifact and materialize a canonical Results folder."""
+"""Retrieve and stage GitHub Actions artifacts in the canonical Results folder layout."""
 
 import json
 import re
+import tempfile
 import zipfile
+from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path, PurePosixPath
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from livingproof_results import (
+    DEFAULT_PAGE_LIMIT,
+    MAX_PAGE_LIMIT,
+    Page,
+    StoreUnavailableError,
+    store,
+)
+
+REPO_PATTERN = re.compile(r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)")
 REF_PATTERN = re.compile(
     r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)"
     r"(?:#|/artifacts/)(?P<artifact_id>[1-9][0-9]*)"
 )
-RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+_TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
+def parse_owner_repo(repo_ref: str) -> tuple[str, str]:
+    """Parse ``owner/repo``."""
+    match = REPO_PATTERN.fullmatch(repo_ref.strip())
+    if not match:
+        raise ValueError(f"Invalid repository {repo_ref!r}. Expected 'owner/repo'.")
+    return match.group("owner"), match.group("repo")
 
 
 def parse_run_ref(run_ref: str) -> tuple[str, str, str]:
@@ -27,16 +48,20 @@ def parse_run_ref(run_ref: str) -> tuple[str, str, str]:
     return match.group("owner"), match.group("repo"), match.group("artifact_id")
 
 
-def download_artifact_zip(owner: str, repo: str, artifact_id: str, token: str) -> bytes:
-    """Download an artifact zip from GitHub Actions using caller-supplied credentials."""
-    if not token or not token.strip():
+def _require_token(token: str) -> str:
+    stripped = token.strip() if token else ""
+    if not stripped:
         raise ValueError("Missing GitHub credentials (set GH_TOKEN or GITHUB_TOKEN).")
-    url = f"https://api.github.com/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip"
+    return stripped
+
+
+def _github_get(url: str, token: str, *, accept: str) -> bytes:
+    auth_token = _require_token(token)
     request = Request(
         url,
         headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token.strip()}",
+            "Accept": accept,
+            "Authorization": f"Bearer {auth_token}",
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
@@ -44,22 +69,111 @@ def download_artifact_zip(owner: str, repo: str, artifact_id: str, token: str) -
         with urlopen(request, timeout=60) as response:
             return response.read()
     except HTTPError as exc:
-        raise RuntimeError(
-            f"GitHub Actions artifact request failed with HTTP {exc.code} for {owner}/{repo}#{artifact_id}."
+        if exc.code == 404:
+            raise FileNotFoundError(f"GitHub Actions resource not found ({url}).") from None
+        if exc.code in _TRANSIENT_HTTP_CODES:
+            raise StoreUnavailableError(
+                f"GitHub Actions API temporarily unavailable (HTTP {exc.code}); retry later."
+            ) from None
+        raise RuntimeError(f"GitHub Actions API request failed with HTTP {exc.code}.") from None
+    except (URLError, TimeoutError) as exc:
+        reason = getattr(exc, "reason", str(exc))
+        raise StoreUnavailableError(
+            f"GitHub Actions API unavailable ({reason}); retry later."
         ) from None
-    except URLError as exc:
-        raise RuntimeError(
-            f"GitHub Actions artifact request failed for {owner}/{repo}#{artifact_id}: {exc.reason}."
-        ) from None
+
+
+def list_artifacts_page(
+    owner: str,
+    repo: str,
+    token: str,
+    *,
+    name_prefix: str | None = None,
+    include_expired: bool = False,
+    limit: int = DEFAULT_PAGE_LIMIT,
+    offset: int = 0,
+    fetcher: Callable[[str, str, str], dict[str, Any]] | None = None,
+) -> Page[dict[str, Any]]:
+    """List GitHub Actions artifacts for ``owner/repo`` with pagination."""
+    valid_limit, valid_offset = store.validate_pagination(limit, offset)
+    if fetcher is not None:
+        payload = fetcher(owner, repo, token)
+    else:
+        url = f"https://api.github.com/repos/{owner}/{repo}/actions/artifacts?per_page={MAX_PAGE_LIMIT}"
+        raw = _github_get(url, token, accept="application/vnd.github+json")
+        payload = json.loads(raw.decode("utf-8"))
+
+    artifacts = payload.get("artifacts", [])
+    filtered: list[dict[str, Any]] = []
+    for item in artifacts:
+        if not include_expired and item.get("expired", False):
+            continue
+        name = str(item.get("name", ""))
+        if name_prefix and not name.startswith(name_prefix):
+            continue
+        artifact_id = item.get("id")
+        filtered.append(
+            {
+                "id": artifact_id,
+                "name": name,
+                "run_ref": f"{owner}/{repo}#{artifact_id}",
+                "size_in_bytes": item.get("size_in_bytes"),
+                "created_at": item.get("created_at"),
+                "expires_at": item.get("expires_at"),
+                "expired": bool(item.get("expired", False)),
+            }
+        )
+
+    items = filtered[valid_offset : valid_offset + valid_limit]
+    return Page(
+        items=items,
+        total=len(filtered),
+        limit=valid_limit,
+        offset=valid_offset,
+    )
+
+
+def download_artifact_zip(owner: str, repo: str, artifact_id: str, token: str) -> bytes:
+    """Download an artifact zip from GitHub Actions using caller-supplied credentials."""
+    url = f"https://api.github.com/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip"
+    return _github_get(url, token, accept="application/vnd.github+json")
+
+
+def stage_results(
+    source_dir: Path,
+    stage_dir: Path,
+    *,
+    run_id: str | None = None,
+) -> Path:
+    """Stage canonical results from ``source_dir`` into ``stage_dir`` for artifact upload."""
+    if not source_dir.is_dir():
+        raise FileNotFoundError(f"Source results directory does not exist: {source_dir}")
+
+    if run_id is not None:
+        run_ids = [store.validate_run_id(run_id)]
+        store.run_dir(source_dir, run_ids[0], must_exist=True)
+    else:
+        run_ids = store._all_run_ids(source_dir)
+        if not run_ids:
+            raise FileNotFoundError(f"No runs found in {source_dir / 'runs'}.")
+
+    store.init_store(stage_dir)
+    for rid in run_ids:
+        payload = store.load_run(source_dir, rid)
+        store.save_run(stage_dir, rid, payload)
+        for rel_file in store._all_run_files(source_dir, rid):
+            src_file = store.file_path(source_dir, rid, rel_file, must_exist=True)
+            store.save_file(stage_dir, rid, src_file, rel_file)
+    return stage_dir
 
 
 def materialize_results_zip(archive_bytes: bytes, output_dir: Path) -> list[str]:
-    """Extract ``runs/<id>.json`` files from an artifact archive and rebuild ``index.json``."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    runs_dir = output_dir / "runs"
-    runs_dir.mkdir(parents=True, exist_ok=True)
+    """Extract ``runs/<id>/run.json`` and payload files, then rebuild indexes."""
+    store.init_store(output_dir)
 
-    loaded_ids: list[str] = []
+    runs_payloads: dict[str, dict[str, Any]] = {}
+    run_files: list[tuple[str, str, bytes]] = []
+
     with zipfile.ZipFile(BytesIO(archive_bytes)) as archive:
         for info in archive.infolist():
             if info.is_dir():
@@ -67,41 +181,55 @@ def materialize_results_zip(archive_bytes: bytes, output_dir: Path) -> list[str]
             member = PurePosixPath(info.filename)
             if member.is_absolute() or ".." in member.parts:
                 raise ValueError(f"Unsafe archive entry path: {info.filename!r}")
-            if len(member.parts) != 2 or member.parts[0] != "runs" or member.suffix != ".json":
+            if len(member.parts) < 3 or member.parts[0] != "runs":
                 continue
-            run_id = member.stem
-            if not RUN_ID_PATTERN.fullmatch(run_id) or ".." in run_id:
-                raise ValueError(f"Invalid run ID in archive: {run_id!r}")
-            payload = json.loads(archive.read(info).decode("utf-8"))
-            (runs_dir / f"{run_id}.json").write_text(
-                json.dumps(payload, indent=2) + "\n", encoding="utf-8"
-            )
-            loaded_ids.append(run_id)
+            run_id = store.validate_run_id(member.parts[1])
+            rel_inside_run = PurePosixPath(*member.parts[2:]).as_posix()
+            if rel_inside_run == "run.json":
+                payload = json.loads(archive.read(info).decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise TypeError(f"Expected a JSON object in {info.filename!r}.")
+                runs_payloads[run_id] = payload
+            elif rel_inside_run == "index.json":
+                continue
+            else:
+                run_files.append((run_id, rel_inside_run, archive.read(info)))
 
-    if not loaded_ids:
-        raise ValueError("Artifact archive contained no runs/<id>.json entries.")
+    if not runs_payloads:
+        raise ValueError("Artifact archive contained no runs/<id>/run.json entries.")
 
-    entries: list[dict] = []
-    for run_path in sorted(runs_dir.glob("*.json")):
-        payload = json.loads(run_path.read_text(encoding="utf-8"))
-        entry = {"id": payload.get("id", run_path.stem)}
-        for key in ("timestamp", "scenario", "outcome", "robot"):
-            if key in payload:
-                entry[key] = payload[key]
-        entries.append(entry)
-    (output_dir / "index.json").write_text(
-        json.dumps({"runs": entries}, indent=2) + "\n", encoding="utf-8"
-    )
-    return sorted(loaded_ids)
+    for run_id, payload in sorted(runs_payloads.items()):
+        store.save_run(output_dir, run_id, payload)
+
+    if run_files:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            for idx, (run_id, rel_path, content) in enumerate(run_files):
+                if run_id not in runs_payloads:
+                    raise ValueError(
+                        f"Archive contains file {rel_path!r} for run {run_id!r} without run.json."
+                    )
+                staged_tmp = tmp_root / f"blob-{idx}"
+                staged_tmp.write_bytes(content)
+                store.save_file(output_dir, run_id, staged_tmp, rel_path)
+
+    return sorted(runs_payloads)
 
 
 def load_artifact(
     run_ref: str,
     output_dir: Path,
     token: str,
-    fetcher=None,
-) -> list[str]:
+    fetcher: Callable[[str, str, str, str], bytes] | None = None,
+) -> dict[str, Any]:
     """Download one GitHub Actions artifact and materialize the standard Results folder."""
     owner, repo, artifact_id = parse_run_ref(run_ref)
     archive_bytes = (fetcher or download_artifact_zip)(owner, repo, artifact_id, token)
-    return materialize_results_zip(archive_bytes, output_dir)
+    loaded_ids = materialize_results_zip(archive_bytes, output_dir)
+    return {
+        "index": str(store.index_path(output_dir)),
+        "runs": loaded_ids,
+        "run_indexes": {
+            rid: str(store.run_index_path(output_dir, rid, must_exist=True)) for rid in loaded_ids
+        },
+    }

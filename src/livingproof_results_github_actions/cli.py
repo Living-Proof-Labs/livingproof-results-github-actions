@@ -1,18 +1,111 @@
 # SPDX-License-Identifier: Apache-2.0
 """CLI entry point for livingproof-results-github-actions."""
 
+import json
 import os
 from pathlib import Path
 
 import click
+from livingproof_results import DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, StoreUnavailableError
 
 from livingproof_results_github_actions import __version__, adapter
+
+
+def _resolve_token() -> str:
+    return os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 
 
 @click.group(name="results-github-actions")
 @click.version_option(version=__version__, prog_name="livingproof-results-github-actions")
 def results_github_actions() -> None:
-    """Retrieve stored verification results from GitHub Actions artifacts."""
+    """Stage, list, and retrieve verification results using GitHub Actions artifacts."""
+
+
+@results_github_actions.command("list")
+@click.argument("repo_ref")
+@click.option("--prefix", default=None, help="Filter artifacts by name prefix.")
+@click.option("--include-expired", is_flag=True, help="Include expired artifacts.")
+@click.option(
+    "--limit",
+    type=int,
+    default=DEFAULT_PAGE_LIMIT,
+    show_default=True,
+    help=f"Maximum number of artifacts to return (1-{MAX_PAGE_LIMIT}).",
+)
+@click.option(
+    "--offset",
+    type=int,
+    default=0,
+    show_default=True,
+    help="Zero-based starting offset for pagination.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output paginated JSON.")
+def list_command(
+    repo_ref: str,
+    prefix: str | None,
+    include_expired: bool,
+    limit: int,
+    offset: int,
+    as_json: bool,
+) -> None:
+    """List available results artifacts in REPO_REF (owner/repo)."""
+    token = _resolve_token()
+    try:
+        owner, repo = adapter.parse_owner_repo(repo_ref)
+        page = adapter.list_artifacts_page(
+            owner,
+            repo,
+            token,
+            name_prefix=prefix,
+            include_expired=include_expired,
+            limit=limit,
+            offset=offset,
+        )
+    except (FileNotFoundError, StoreUnavailableError, ValueError, TypeError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(page.to_dict(), indent=2))
+    else:
+        for item in page.items:
+            click.echo(f"{item['run_ref']}\t{item['name']}")
+
+
+@results_github_actions.command("stage")
+@click.option(
+    "--source",
+    "source_dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    required=True,
+    help="Path to the source canonical results folder.",
+)
+@click.option(
+    "--output",
+    "stage_dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    required=True,
+    help="Staging directory path to prepare for artifact upload.",
+)
+@click.option("--run-id", default=None, help="Stage only a single RUN_ID.")
+@click.option("--json", "as_json", is_flag=True, help="Output result as JSON.")
+def stage_command(
+    source_dir: Path,
+    stage_dir: Path,
+    run_id: str | None,
+    as_json: bool,
+) -> None:
+    """Stage canonical results into OUTPUT for GitHub Actions artifact upload."""
+    try:
+        staged = adapter.stage_results(source_dir, stage_dir, run_id=run_id)
+    except (FileNotFoundError, ValueError, TypeError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(
+            json.dumps({"stage": str(staged), "index": str(staged / "index.json")}, indent=2)
+        )
+    else:
+        click.echo(str(staged))
 
 
 @results_github_actions.command("load")
@@ -24,12 +117,16 @@ def results_github_actions() -> None:
     required=True,
     help="Target directory for the materialized canonical results folder.",
 )
-def load_command(run_ref: str, output_dir: Path) -> None:
-    """Download RUN_REF (owner/repo#artifact_id) and materialize OUTPUT."""
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+@click.option("--json", "as_json", is_flag=True, help="Output index path and run metadata as JSON.")
+def load_command(run_ref: str, output_dir: Path, as_json: bool) -> None:
+    """Download RUN_REF (owner/repo#artifact_id) into OUTPUT and print its index.json path."""
+    token = _resolve_token()
     try:
-        loaded_ids = adapter.load_artifact(run_ref, output_dir, token)
-    except (ValueError, RuntimeError) as exc:
+        result = adapter.load_artifact(run_ref, output_dir, token)
+    except (FileNotFoundError, StoreUnavailableError, ValueError, TypeError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
-    for run_id in loaded_ids:
-        click.echo(run_id)
+
+    if as_json:
+        click.echo(json.dumps(result, indent=2))
+    else:
+        click.echo(result["index"])
