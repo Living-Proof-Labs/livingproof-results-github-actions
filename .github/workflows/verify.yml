@@ -17,18 +17,19 @@ jobs:
       artifact-id: ${{ steps.fixture_action.outputs.artifact-id }}
       artifact-name: ${{ steps.fixture_action.outputs.artifact-name }}
     runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/living-proof-labs/livingproof:2.9.6-development@sha256:77fbc612137448972f0cd793bf29b9092a561ac4c11ef39c7fcd99a6f4a8245d
+      options: --user root
+    env:
+      UV_PROJECT_ENVIRONMENT: .venv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
-      - name: Run repository Task verification when configured
-        if: hashFiles('Taskfile.yml') != ''
-        uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
-        with:
-          version: '3.54.0'
+      - name: Trust the workspace checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - if: hashFiles('Taskfile.yml') != ''
         run: |
           task setup
@@ -77,22 +78,25 @@ jobs:
       contents: read
       actions: read
     runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/living-proof-labs/livingproof:2.9.6-development@sha256:77fbc612137448972f0cd793bf29b9092a561ac4c11ef39c7fcd99a6f4a8245d
+      options: --user root
+    env:
+      UV_PROJECT_ENVIRONMENT: .venv
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
-      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
-        with:
-          version: '3.54.0'
+      - name: Trust the workspace checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: task setup
-      - name: List and load uploaded fixture artifact via CLI
+      - name: List and load uploaded fixture artifact from workflow history via CLI
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --prefix "${{ needs.verify.outputs.artifact-name }}" --json
-          INDEX_PATH="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}#${{ needs.verify.outputs.artifact-id }}" --output "${{ runner.temp }}/loaded-fixture-results")"
+          uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --workflow verify.yml --prefix "${{ needs.verify.outputs.artifact-name }}" --json
+          INDEX_PATH="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}" --workflow verify.yml --prefix "${{ needs.verify.outputs.artifact-name }}" --output "${{ runner.temp }}/loaded-fixture-results")"
           test "$INDEX_PATH" = "${{ runner.temp }}/loaded-fixture-results/index.json"
           test -f "$INDEX_PATH"
           test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/run.json"
