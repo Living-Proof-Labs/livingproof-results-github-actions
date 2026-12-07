@@ -102,23 +102,43 @@ def test_list_artifacts_pagination_and_filtering():
 
 
 def test_github_get_maps_transient_errors_to_store_unavailable(monkeypatch):
-    def fake_urlopen_503(_req, timeout=60):
+    def fake_open_503(_req, timeout=60):
         raise HTTPError("https://api.github.com/x", 503, "Service Unavailable", {}, None)
 
-    monkeypatch.setattr(adapter, "urlopen", fake_urlopen_503)
+    monkeypatch.setattr(adapter, "_open_request", fake_open_503)
     with pytest.raises(StoreUnavailableError, match="retry later"):
         adapter.download_artifact_zip("o", "r", "1", "secret-tok")
 
-    def fake_urlopen_404(_req, timeout=60):
+    def fake_open_404(_req, timeout=60):
         raise HTTPError("https://api.github.com/x", 404, "Not Found", {}, None)
 
-    monkeypatch.setattr(adapter, "urlopen", fake_urlopen_404)
+    monkeypatch.setattr(adapter, "_open_request", fake_open_404)
     with pytest.raises(FileNotFoundError):
         adapter.download_artifact_zip("o", "r", "1", "secret-tok")
 
-    def fake_urlopen_net(_req, timeout=60):
+    def fake_open_net(_req, timeout=60):
         raise URLError("connection reset")
 
-    monkeypatch.setattr(adapter, "urlopen", fake_urlopen_net)
+    monkeypatch.setattr(adapter, "_open_request", fake_open_net)
     with pytest.raises(StoreUnavailableError, match="unavailable"):
         adapter.download_artifact_zip("o", "r", "1", "secret-tok")
+
+
+def test_cross_origin_redirect_strips_authorization_header():
+    from urllib.request import Request
+
+    handler = adapter._StripAuthOnCrossOriginRedirect()
+    req = Request(
+        "https://api.github.com/repos/o/r/actions/artifacts/1/zip",
+        headers={"Authorization": "Bearer secret-tok"},
+    )
+    redirected = handler.redirect_request(
+        req,
+        None,
+        302,
+        "Found",
+        {},
+        "https://pipelines.actions.githubusercontent.com/dl?sig=abc",
+    )
+    assert redirected is not None
+    assert "Authorization" not in redirected.headers
