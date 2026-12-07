@@ -8,14 +8,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_entry_point_registered():
+def test_livingproof_discovers_the_command_under_livingproof_commands():
+    """The installed distribution registers its Click group where livingproof looks for plugins."""
+    from click.testing import CliRunner
+
+    from livingproof_results_github_actions.cli import results_github_actions
+
     eps = [
         ep
-        for ep in entry_points(group="livingproof.capability.commands")
-        if ep.name == "results-github-actions"
+        for ep in entry_points(group="livingproof.commands")
+        if ep.dist is not None and ep.dist.name == "livingproof-results-github-actions"
     ]
-    assert len(eps) == 1
-    assert eps[0].value == "livingproof_results_github_actions.cli:results_github_actions"
+    assert [ep.name for ep in eps] == ["results-github-actions"]
+    command = eps[0].load()
+    assert command is results_github_actions
+    res = CliRunner().invoke(command, ["--help"])
+    assert res.exit_code == 0, res.output
+    for name in ("list", "stage", "load"):
+        assert name in res.output
 
 
 def test_clean_wheel_install_and_help(tmp_path):
@@ -45,6 +55,24 @@ def test_clean_wheel_install_and_help(tmp_path):
         [str(cli_bin), "load", "--help"], capture_output=True, text=True, check=True
     )
     assert "--output" in load_help.stdout
+
+    discovered = subprocess.run(
+        [
+            str(python),
+            "-c",
+            (
+                "from importlib.metadata import entry_points; "
+                "(ep,) = [e for e in entry_points(group='livingproof.commands') "
+                "if e.dist.name == 'livingproof-results-github-actions']; "
+                "print(ep.name); ep.load().main(['--help'], standalone_mode=False)"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert discovered.stdout.splitlines()[0] == "results-github-actions"
+    assert "load" in discovered.stdout
 
 
 def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_path):

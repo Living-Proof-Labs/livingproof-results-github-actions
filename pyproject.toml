@@ -18,7 +18,7 @@ dependencies = [
 [project.scripts]
 livingproof-results-github-actions = "livingproof_results_github_actions.cli:results_github_actions"
 
-[project.entry-points."livingproof.capability.commands"]
+[project.entry-points."livingproof.commands"]
 results-github-actions = "livingproof_results_github_actions.cli:results_github_actions"
 
 [dependency-groups]
