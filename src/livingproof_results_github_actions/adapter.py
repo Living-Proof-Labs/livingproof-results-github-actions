@@ -5,7 +5,6 @@ import json
 import re
 import stat
 import tempfile
-import warnings
 import zipfile
 from collections.abc import Callable
 from io import BytesIO
@@ -18,10 +17,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from livingproof_results import (
     DEFAULT_PAGE_LIMIT,
     MAX_PAGE_LIMIT,
-    CorruptRunWarning,
     Page,
     StoreUnavailableError,
-    list_runs,
     load_run,
     open_stored_run,
     rebuild_index,
@@ -269,22 +266,21 @@ def download_artifact_zip(owner: str, repo: str, artifact_id: str, token: str) -
 
 
 def _stored_run_ids(source_dir: Path) -> list[str]:
-    """Rebuild the store's ``index.json`` from ``runs/``, then return every run id it lists.
+    """Return the name of every run folder under ``source_dir/runs/``, sorted.
 
-    The index is derived, so a stale one is rebuilt rather than trusted. A run whose
-    ``run.json`` cannot be read is an error here, not a silently skipped run.
+    Read-only: ``index.json`` is neither trusted nor rewritten, so a run missing from a
+    stale index is still found. Files and dot-named entries (such as the store's own
+    ``.incoming-*`` staging folders) are not runs. Every folder returned is then loaded
+    and verified by ``load_run``, so a folder that is not a valid run is refused, not skipped.
     """
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", CorruptRunWarning)
-        rebuild_index(source_dir)
-    ids: list[str] = []
-    offset = 0
-    while True:
-        entries = list_runs(source_dir, limit=MAX_PAGE_LIMIT, offset=offset)
-        ids.extend(entry["id"] for entry in entries)
-        if len(entries) < MAX_PAGE_LIMIT:
-            return ids
-        offset += MAX_PAGE_LIMIT
+    runs_dir = source_dir / "runs"
+    if not runs_dir.is_dir():
+        return []
+    return sorted(
+        entry.name
+        for entry in runs_dir.iterdir()
+        if entry.is_dir() and not entry.name.startswith(".")
+    )
 
 
 def _save_all_or_none(store_dir: Path, folders: list[Path]) -> list[Path]:

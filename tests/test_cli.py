@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 from livingproof_results import StoreUnavailableError, save_run
 
@@ -159,3 +160,31 @@ def test_list_and_load_with_workflow_cli(tmp_path, monkeypatch):
     )
     assert load_res.exit_code == 0, load_res.output
     assert load_res.output.strip() == str(out_dir / "index.json")
+
+
+@pytest.mark.parametrize(
+    ("corrupt", "message"),
+    [
+        ("{not json", "not valid JSON"),
+        (json.dumps({"id": FIXTURE_RUN_ID, "outcome": "PASS"}), "failed verification"),
+    ],
+    ids=["invalid-json", "schema-invalid"],
+)
+def test_stage_refuses_a_corrupt_source_run_json_cleanly(tmp_path, corrupt, message):
+    source = tmp_path / "source"
+    make_run(tmp_path / "run", b"payload", run_id=FIXTURE_RUN_ID)
+    save_run(source, tmp_path / "run")
+    (source / "runs" / FIXTURE_RUN_ID / "run.json").write_text(corrupt, encoding="utf-8")
+    before = snapshot(source)
+
+    stage_dir = tmp_path / "stage"
+    res = CliRunner().invoke(
+        results_github_actions, ["stage", "--source", str(source), "--output", str(stage_dir)]
+    )
+    assert res.exit_code == 1
+    assert isinstance(res.exception, SystemExit)
+    assert "Traceback" not in res.output
+    assert res.output.startswith("Error: ")
+    assert message in res.output
+    assert not stage_dir.exists()
+    assert snapshot(source) == before

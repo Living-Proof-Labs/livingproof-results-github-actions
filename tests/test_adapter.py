@@ -8,7 +8,6 @@ from urllib.error import HTTPError, URLError
 import pytest
 from livingproof_results import (
     MAX_PAGE_LIMIT,
-    CorruptRunWarning,
     StoreUnavailableError,
     list_runs,
 )
@@ -215,14 +214,66 @@ def test_stage_rebuilds_a_stale_index_instead_of_skipping_runs(tmp_path):
     assert sorted(p.name for p in (tmp_path / "stage" / "runs").iterdir()) == [ID_A, ID_B]
 
 
-def test_stage_fails_on_an_unreadable_source_run_instead_of_skipping_it(tmp_path):
+def _tree_state(root: Path) -> dict[str, tuple]:
+    """Every path under ``root`` (and ``root`` itself) with its bytes, mode and mtime."""
+    state = {}
+    for path in [root, *sorted(root.rglob("*"))]:
+        info = path.lstat()
+        content = path.read_bytes() if path.is_file() else None
+        state[path.relative_to(root).as_posix()] = (content, info.st_mode, info.st_mtime_ns)
+    return state
+
+
+def _read_only(root: Path) -> None:
+    for path in [root, *root.rglob("*")]:
+        path.chmod(0o555 if path.is_dir() else 0o444)
+
+
+def _writable(root: Path) -> None:
+    for path in [root, *root.rglob("*")]:
+        path.chmod(0o755 if path.is_dir() else 0o644)
+
+
+def test_stage_never_writes_to_a_read_only_source_with_a_stale_index(tmp_path):
     source = _store_with_a_and_b(tmp_path, b"b")
-    (source / "runs" / ID_B / "run.json").write_text("{not json", encoding="utf-8")
+    index = source / "index.json"
+    stale = json.loads(index.read_text(encoding="utf-8"))
+    stale["runs"] = [entry for entry in stale["runs"] if entry["id"] == ID_A]
+    index.write_text(json.dumps(stale), encoding="utf-8")
+    _read_only(source)
+    before = _tree_state(source)
+    try:
+        adapter.stage_results(source, tmp_path / "stage")
+        after = _tree_state(source)
+    finally:
+        _writable(source)
+    assert after == before
+    assert sorted(p.name for p in (tmp_path / "stage" / "runs").iterdir()) == [ID_A, ID_B]
+
+
+def test_a_refused_1x_stage_leaves_the_source_untouched(tmp_path):
+    source = tmp_path / "source-1x"
+    (source / "runs" / ID_A).mkdir(parents=True)
+    (source / "runs" / ID_A / "run.json").write_text(
+        json.dumps({"id": ID_A, "outcome": "PASS"}), encoding="utf-8"
+    )
+    (source / "index.json").write_text(json.dumps({"runs": [{"id": ID_A}]}), encoding="utf-8")
+    before = _tree_state(source)
 
     stage_dir = tmp_path / "stage"
-    with pytest.raises(CorruptRunWarning):
+    with pytest.raises(ValueError, match="failed verification"):
         adapter.stage_results(source, stage_dir)
-    assert snapshot(stage_dir) == {}
+    assert _tree_state(source) == before
+    assert not stage_dir.exists()
+
+
+def test_stage_ignores_files_and_dot_folders_in_runs(tmp_path):
+    source = _store_with_a_and_b(tmp_path, b"b")
+    (source / "runs" / ".incoming-leftover").mkdir()
+    (source / "runs" / "notes.txt").write_text("not a run", encoding="utf-8")
+
+    adapter.stage_results(source, tmp_path / "stage")
+    assert sorted(p.name for p in (tmp_path / "stage" / "runs").iterdir()) == [ID_A, ID_B]
 
 
 def test_refuses_a_duplicate_archive_entry(tmp_path, fixture_archive):
