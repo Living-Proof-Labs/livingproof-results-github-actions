@@ -10,7 +10,8 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from livingproof_results import (
     DEFAULT_PAGE_LIMIT,
@@ -27,6 +28,23 @@ REF_PATTERN = re.compile(
 )
 
 _TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
+class _StripAuthOnCrossOriginRedirect(HTTPRedirectHandler):
+    """Do not forward GitHub Bearer tokens to redirected artifact storage hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if (
+            redirected is not None
+            and urlparse(req.full_url).netloc != urlparse(redirected.full_url).netloc
+        ):
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+def _open_request(request: Request, *, timeout: int = 60):
+    return build_opener(_StripAuthOnCrossOriginRedirect).open(request, timeout=timeout)
 
 
 def parse_owner_repo(repo_ref: str) -> tuple[str, str]:
@@ -66,7 +84,7 @@ def _github_get(url: str, token: str, *, accept: str) -> bytes:
         },
     )
     try:
-        with urlopen(request, timeout=60) as response:
+        with _open_request(request, timeout=60) as response:
             return response.read()
     except HTTPError as exc:
         if exc.code == 404:

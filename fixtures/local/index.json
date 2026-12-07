@@ -1,0 +1,11 @@
+{
+  "runs": [
+    {
+      "id": "0193a8f0-0000-7000-8000-000000000001",
+      "timestamp": "2026-12-07T06:00:00Z",
+      "scenario": "hallway-walk",
+      "outcome": "PASS",
+      "robot": "fixture-bot"
+    }
+  ]
+}

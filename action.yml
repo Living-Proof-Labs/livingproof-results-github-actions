@@ -22,6 +22,10 @@ inputs:
     description: Local staging directory path before artifact upload.
     required: false
     default: ${{ runner.temp }}/livingproof-results-stage
+  package-source:
+    description: Package specifier or local path passed to uvx --from.
+    required: false
+    default: livingproof-results-github-actions
 
 outputs:
   stage-dir:
@@ -47,12 +51,13 @@ runs:
         INPUT_SOURCE: ${{ inputs.source }}
         INPUT_STAGE_DIR: ${{ inputs.stage-dir }}
         INPUT_RUN_ID: ${{ inputs.run-id }}
+        INPUT_PACKAGE_SOURCE: ${{ inputs.package-source }}
       run: |
         args=(--source "$INPUT_SOURCE" --output "$INPUT_STAGE_DIR")
         if [ -n "$INPUT_RUN_ID" ]; then
           args+=(--run-id "$INPUT_RUN_ID")
         fi
-        uvx --from livingproof-results-github-actions livingproof-results-github-actions stage "${args[@]}"
+        uvx --from "$INPUT_PACKAGE_SOURCE" livingproof-results-github-actions stage "${args[@]}"
         echo "stage-dir=$INPUT_STAGE_DIR" >> "$GITHUB_OUTPUT"
 
     - name: Upload results artifact

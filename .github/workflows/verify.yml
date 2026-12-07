@@ -13,6 +13,9 @@ jobs:
     permissions:
       contents: read
       checks: write
+    outputs:
+      artifact-id: ${{ steps.fixture_action.outputs.artifact-id }}
+      artifact-name: ${{ steps.fixture_action.outputs.artifact-name }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -30,6 +33,14 @@ jobs:
         run: |
           task setup
           task verify
+      - name: Exercise composite action with test fixtures
+        id: fixture_action
+        uses: ./
+        with:
+          source: fixtures/local
+          artifact-name: fixture-results-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: '1'
+          package-source: ${{ github.workspace }}
       - name: Publish test results
         id: report
         if: ${{ !cancelled() && hashFiles('artifacts/tests.xml') != '' }}
@@ -59,6 +70,35 @@ jobs:
             echo "Check: ${{ steps.report.outputs.url }}"
             echo "Raw JUnit report retained for 30 days as artifact junit-report-${{ github.event.pull_request.head.sha || github.sha }}."
           } >> "$GITHUB_STEP_SUMMARY"
+  verify-fixture-load:
+    needs: [verify]
+    if: needs.verify.outputs.artifact-id != ''
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
+        with:
+          version: '3.54.0'
+      - run: task setup
+      - name: List and load uploaded fixture artifact via CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --prefix "${{ needs.verify.outputs.artifact-name }}" --json
+          INDEX_PATH="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}#${{ needs.verify.outputs.artifact-id }}" --output "${{ runner.temp }}/loaded-fixture-results")"
+          test "$INDEX_PATH" = "${{ runner.temp }}/loaded-fixture-results/index.json"
+          test -f "$INDEX_PATH"
+          test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/run.json"
+          test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/index.json"
+          test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/media/sample.txt"
+          uv run --locked --no-sync --no-python-downloads livingproof-results index show 0193a8f0-0000-7000-8000-000000000001 --store "${{ runner.temp }}/loaded-fixture-results"
   release-candidate:
     if: github.event_name == 'pull_request' && github.base_ref == 'main'
     permissions:
@@ -67,7 +107,7 @@ jobs:
   verification-gate:
     name: Repository verification gate
     if: always()
-    needs: [verify, release-candidate]
+    needs: [verify, verify-fixture-load, release-candidate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
@@ -75,5 +115,5 @@ jobs:
       - uses: Living-Proof-Labs/release-action/.github/actions/verification-gate@v1.4.2
         with:
           needs: ${{ toJSON(needs) }}
-          required-jobs: verify, release-candidate
+          required-jobs: verify, verify-fixture-load, release-candidate
           allowed-skips: '{"push":["release-candidate"],"workflow_dispatch":["release-candidate"],"merge_group":["release-candidate"]}'
