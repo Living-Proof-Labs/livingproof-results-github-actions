@@ -44,15 +44,27 @@ def _stage_script(text: str) -> str:
 
 def _stub(directory: Path, name: str, log: Path) -> None:
     path = directory / name
-    path.write_text(
-        f"#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >> {str(log)!r}\n",
-        encoding="utf-8",
-    )
+    quoted_log = str(log)
+    if name == "uv":
+        script = (
+            "#!/bin/sh\n"
+            "printf '%s\\n' "
+            '"uv UV_PROJECT_ENVIRONMENT=${UV_PROJECT_ENVIRONMENT-} '
+            f'VIRTUAL_ENV=${{VIRTUAL_ENV-}}" >> {quoted_log!r}\n'
+            f"printf '%s\\n' \"uv $*\" >> {quoted_log!r}\n"
+        )
+    else:
+        script = f"#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >> {quoted_log!r}\n"
+    path.write_text(script, encoding="utf-8")
     path.chmod(0o755)
 
 
 def _run_stage(
-    tmp_path: Path, *, package_source: str, run_id: str = ""
+    tmp_path: Path,
+    *,
+    package_source: str,
+    run_id: str = "",
+    caller_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     log = tmp_path / "commands.log"
     bindir = tmp_path / "bin"
@@ -74,6 +86,8 @@ def _run_stage(
             "LOG": str(log),
         }
     )
+    if caller_env:
+        env.update(caller_env)
     (tmp_path / "runner").mkdir()
     result = subprocess.run(
         ["bash", "-c", _stage_script(_action_text())],
@@ -96,6 +110,25 @@ def test_default_install_uses_the_action_lock(tmp_path):
     assert "--source fixtures/local" in log
     assert "uvx " not in log
     assert "::warning::" not in result.stdout
+
+
+def test_default_install_does_not_reuse_the_caller_venv(tmp_path):
+    """A caller .venv is not the environment uv syncs."""
+    caller_venv = tmp_path / "workspace" / ".venv"
+    result = _run_stage(
+        tmp_path,
+        package_source="",
+        caller_env={
+            "UV_PROJECT_ENVIRONMENT": str(caller_venv),
+            "VIRTUAL_ENV": str(caller_venv),
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    log = result.command_log  # type: ignore[attr-defined]
+    runner_venv = tmp_path / "runner" / "livingproof-results-github-actions-venv"
+    assert f"UV_PROJECT_ENVIRONMENT={runner_venv}" in log
+    assert f"UV_PROJECT_ENVIRONMENT={caller_venv}" not in log
+    assert f"VIRTUAL_ENV={caller_venv}" in log
 
 
 def test_uvx_from_is_not_unconditional():
