@@ -164,18 +164,22 @@ def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_pat
         ],
         check=True,
     )
+    # The locked release accepts an object robot and the legacy string form.
     schema_probe = subprocess.run(
         [
-            str(python),
+            sys.executable,
             "-c",
             (
-                "import json; from livingproof_results import schema_text; "
+                "import json, jsonschema; "
+                "from livingproof_results import schema_text; "
                 "schema = json.loads(schema_text()); "
                 "robot = schema['properties']['provenance']['properties']['robot']; "
-                "assert robot['type'] == 'object'; "
-                "assert 'name' in robot['required']; "
-                "name = robot['properties']['name']; "
-                "assert name['type'] == 'string' and name.get('pattern')"
+                "obj = next(b for b in robot['oneOf'] if b.get('type') == 'object'); "
+                "assert 'name' in obj['required']; "
+                "name = obj['properties']['name']; "
+                "assert name['type'] == 'string' and name.get('pattern'); "
+                "jsonschema.validate({'name': 'fixture-bot'}, robot); "
+                "jsonschema.validate('fixture-bot', robot)"
             ),
         ],
         capture_output=True,
