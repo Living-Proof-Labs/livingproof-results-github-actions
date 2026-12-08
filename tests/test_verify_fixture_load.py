@@ -123,3 +123,41 @@ def test_verify_fixture_load_uses_the_running_workflow_file():
                 problems.append(f"{workflow_ref} resolved to {actual!r}, expected {expected!r}")
 
     assert not problems, "fixture-load workflow lookup regressed:\n" + "\n".join(problems)
+
+
+def _script_before_list_and_load(script: str) -> str:
+    """Return the fixture-load script lines that run before ``list`` and ``load``."""
+    prefix: list[str] = []
+    for line in script.splitlines():
+        if re.search(r"livingproof-results-github-actions\s+(list|load)\b", line):
+            return "\n".join(prefix)
+        prefix.append(line)
+    raise AssertionError("list and load commands are missing from verify-fixture-load")
+
+
+def test_verify_fixture_load_rejects_an_empty_workflow_file():
+    """An empty derived WORKFLOW_FILE fails before list or load run."""
+    job = _job(_VERIFY_WORKFLOW.read_text(encoding="utf-8"), "verify-fixture-load")
+    prefix = _script_before_list_and_load(_fixture_load_script(job))
+    assert "livingproof-results-github-actions" not in prefix
+
+    empty = subprocess.run(
+        ["bash", "-c", prefix],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={"WORKFLOW_REF": "", "PATH": "/usr/bin:/bin"},
+    )
+    assert empty.returncode != 0, "empty WORKFLOW_FILE must fail before list and load"
+    assert "WORKFLOW_FILE is empty" in empty.stderr
+
+    caller = f"{_WORKFLOW_DIR}/release.yml@refs/heads/main"
+    resolved = subprocess.run(
+        ["bash", "-c", prefix + '\nprintf "%s" "$WORKFLOW_FILE"'],
+        check=False,
+        capture_output=True,
+        text=True,
+        env={"WORKFLOW_REF": caller, "PATH": "/usr/bin:/bin"},
+    )
+    assert resolved.returncode == 0, resolved.stderr
+    assert resolved.stdout == "release.yml"

@@ -100,6 +100,7 @@ jobs:
         run: |
           WORKFLOW_FILE="${WORKFLOW_REF%%@*}"
           WORKFLOW_FILE="${WORKFLOW_FILE##*/}"
+          : "${WORKFLOW_FILE:?WORKFLOW_FILE is empty}"
           uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix "${{ needs.verify.outputs.artifact-name }}" --json
           INDEX_PATH="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix "${{ needs.verify.outputs.artifact-name }}" --output "${{ runner.temp }}/loaded-fixture-results")"
           test "$INDEX_PATH" = "${{ runner.temp }}/loaded-fixture-results/index.json"
