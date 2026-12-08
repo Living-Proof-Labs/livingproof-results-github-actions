@@ -1,6 +1,6 @@
 # livingproof-results-github-actions
 
-Status: released on PyPI as [livingproof-results-github-actions](https://pypi.org/project/livingproof-results-github-actions/) 2.x ([Releases](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/releases)). Commands: `stage`, `list` and `load`. The stage-and-upload [action.yml](action.yml) runs stage, then actions/upload-artifact. It implements the Results store adapter contract ([Results](https://github.com/Living-Proof-Labs/livingproof-results#contracts)).
+Status: released on PyPI as [livingproof-results-github-actions](https://pypi.org/project/livingproof-results-github-actions/) 2.x ([Releases](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/releases)). Commands: `stage`, `list` and `load`. The stage-and-upload [action.yml](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/action.yml) runs stage, then actions/upload-artifact. It implements the Results store adapter contract ([Results](https://github.com/Living-Proof-Labs/livingproof-results#contracts)).
 
 ## Scope
 
@@ -31,13 +31,13 @@ flowchart LR
 
 ## Contracts
 
-- **Store adapter** (released): whole run folders move through the Results [`save_run` and `load_run`](https://github.com/Living-Proof-Labs/livingproof-results#contracts) store API, with pagination and `StoreUnavailableError`. There is no `push` command. Push is the composite [action.yml](action.yml): it runs `stage`, then [`actions/upload-artifact`](https://github.com/actions/upload-artifact). Inputs are `source`, `run-id`, `artifact-name`, `retention-days`, `stage-dir` and `package-source`. Outputs are `stage-dir`, `artifact-name` and `artifact-id`. Pull is `load` (`owner/repo#artifact_id`, or `owner/repo` with `--workflow`). `list` lists artifacts (`--workflow`, `--prefix`, `--json`, and paging with `--limit` and `--offset`). The token comes from `GH_TOKEN` or `GITHUB_TOKEN` and is never logged ([tests/test_cli.py](tests/test_cli.py)). A workflow that loads artifacts needs `actions: read`.
-- **Conformance** (consumed): [`livingproof-results verify`](https://github.com/Living-Proof-Labs/livingproof-results#conformance-check). [tests/test_adapter.py](tests/test_adapter.py) runs it on the loaded run folder, `runs/<id>/`, after a stage-then-load round trip of [fixtures/local](fixtures/local/). [.github/workflows/verify.yml](.github/workflows/verify.yml) runs that same check in `verify-fixture-load`.
+- **Store adapter** (released): whole run folders move through the Results [`save_run` and `load_run`](https://github.com/Living-Proof-Labs/livingproof-results#contracts) store API, with pagination and `StoreUnavailableError`. There is no `push` command. Push is the composite [action.yml](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/action.yml): it runs `stage`, then [`actions/upload-artifact`](https://github.com/actions/upload-artifact). Inputs are `source`, `run-id`, `artifact-name`, `retention-days`, `stage-dir` and `package-source`. Outputs are `stage-dir`, `artifact-name` and `artifact-id`. Pull is `load` (`owner/repo#artifact_id`, or `owner/repo` with `--workflow`). `list` lists artifacts (`--workflow`, `--prefix`, `--json`, and paging with `--limit` and `--offset`). The token comes from `GH_TOKEN` or `GITHUB_TOKEN` and is never logged ([tests/test_cli.py](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/tests/test_cli.py)). A workflow that loads artifacts needs `actions: read`.
+- **Conformance** (consumed): [`livingproof-results verify`](https://github.com/Living-Proof-Labs/livingproof-results#conformance-check). [tests/test_adapter.py](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/tests/test_adapter.py) runs it on the loaded run folder, `runs/<id>/`, after a stage-then-load round trip of [fixtures/local](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/fixtures/local/). [.github/workflows/verify.yml](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/.github/workflows/verify.yml) runs that same check in `verify-fixture-load`.
 - **Folder layout and run result** (to consume): carried unchanged. Each run is a whole folder, `runs/<id>/run.json` plus the evidence files that `run.json` lists by relative path, SHA-256 and media type. This adapter moves run folders whole with the Results `save_run` and `load_run` API, verifies every one before storing it, and does not edit or reshape a run file.
 
 ## Usage
 
-The commands are [src/livingproof_results_github_actions/cli.py](src/livingproof_results_github_actions/cli.py). `list` and `load` read `GH_TOKEN` or `GITHUB_TOKEN`.
+The commands are [src/livingproof_results_github_actions/cli.py](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/src/livingproof_results_github_actions/cli.py). `list` and `load` read `GH_TOKEN` or `GITHUB_TOKEN`.
 
 ```console
 livingproof-results-github-actions stage --source fixtures/local --output stage
@@ -47,7 +47,7 @@ livingproof-results-github-actions load owner/repo --workflow verify.yml --outpu
 livingproof-results verify results/runs/<id>
 ```
 
-In a workflow, [action.yml](action.yml) is the push step. [.github/workflows/verify.yml](.github/workflows/verify.yml) runs that action on [fixtures/local](fixtures/local/), then the `verify-fixture-load` job lists and loads the uploaded artifact. That job's permission is `actions: read`.
+In a workflow, [action.yml](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/action.yml) is the push step. [.github/workflows/verify.yml](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/.github/workflows/verify.yml) runs that action on [fixtures/local](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/fixtures/local/), then the `verify-fixture-load` job lists and loads the uploaded artifact. That job's permission is `actions: read`.
 
 ## Relationships
 
@@ -58,13 +58,13 @@ In the planned design:
 - [Results](https://github.com/Living-Proof-Labs/livingproof-results) defines `save_run` and `load_run`, pagination and `StoreUnavailableError`. Its README names the store adapter contract this package implements.
 - [Verify Action](https://github.com/Living-Proof-Labs/verify-action) will push newly filed runs after verification, as an artifact on its own workflow run.
 - [Report Action](https://github.com/Living-Proof-Labs/report-action) will pull runs into a folder before assembly.
-- [Living Proof](https://github.com/Living-Proof-Labs/livingproof) will be the coordinator. This package registers `results-github-actions` on the `livingproof.commands` entry point ([plugin docs](https://github.com/Living-Proof-Labs/livingproof/blob/main/docs/plugins.md)), which [tests/test_wheel_install.py](tests/test_wheel_install.py) checks, so the coordinator can run it as `livingproof results-github-actions`. The coordinator will run the steps in order and refuse contract versions that don't match. It has no version check today. This package does not import the umbrella CLI. CI calls these commands directly.
+- [Living Proof](https://github.com/Living-Proof-Labs/livingproof) will be the coordinator. This package registers `results-github-actions` on the `livingproof.commands` entry point ([plugin docs](https://github.com/Living-Proof-Labs/livingproof/blob/main/docs/plugins.md)), which [tests/test_wheel_install.py](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/tests/test_wheel_install.py) checks, so the coordinator can run it as `livingproof results-github-actions`. The coordinator will run the steps in order and refuse contract versions that don't match. It has no version check today. This package does not import the umbrella CLI. CI calls these commands directly.
 
 The action is a thin wrapper that calls this package's tested code. Ports to GitLab or CircleCI will need only a new wrapper, or a new adapter for a different store.
 
 ### Push and pull with artifacts
 
-The diagram is the planned shape: Verify Action pushes, and `load` pulls. Today, push is [action.yml](action.yml), and the workflow that exercises it is [verify.yml](.github/workflows/verify.yml).
+The diagram is the planned shape: Verify Action pushes, and `load` pulls. Today, push is [action.yml](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/action.yml), and the workflow that exercises it is [verify.yml](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/.github/workflows/verify.yml).
 
 ```mermaid
 sequenceDiagram
