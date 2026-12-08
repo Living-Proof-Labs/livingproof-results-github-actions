@@ -41,7 +41,6 @@ jobs:
           source: fixtures/local
           artifact-name: fixture-results-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: '1'
-          package-source: ${{ github.workspace }}
       - name: Publish test results
         id: report
         if: ${{ !cancelled() && hashFiles('artifacts/tests.xml') != '' }}

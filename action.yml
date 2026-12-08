@@ -23,9 +23,12 @@ inputs:
     required: false
     default: ${{ runner.temp }}/livingproof-results-stage
   package-source:
-    description: Package specifier or local path passed to uvx --from.
+    description: >-
+      Optional package specifier or local path passed to uvx --from.
+      Deprecated: leave this empty to install from this action's lock.
+      This input will be removed in a later release.
     required: false
-    default: livingproof-results-github-actions
+    default: ''
 
 outputs:
   stage-dir:
@@ -41,11 +44,11 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Check for preinstalled uvx
+    - name: Check for preinstalled uv
       id: check_uv
       shell: bash
       run: |
-        if command -v uvx >/dev/null 2>&1; then
+        if command -v uv >/dev/null 2>&1 && command -v uvx >/dev/null 2>&1; then
           echo "present=true" >> "$GITHUB_OUTPUT"
         else
           echo "present=false" >> "$GITHUB_OUTPUT"
@@ -68,7 +71,14 @@ runs:
         if [ -n "$INPUT_RUN_ID" ]; then
           args+=(--run-id "$INPUT_RUN_ID")
         fi
-        uvx --from "$INPUT_PACKAGE_SOURCE" livingproof-results-github-actions stage "${args[@]}"
+        if [ -n "$INPUT_PACKAGE_SOURCE" ]; then
+          echo "::warning::package-source is deprecated and will be removed in a later release."
+          uvx --from "$INPUT_PACKAGE_SOURCE" livingproof-results-github-actions stage "${args[@]}"
+        else
+          UV_PROJECT_ENVIRONMENT="${RUNNER_TEMP}/livingproof-results-github-actions-venv" \
+            uv run --frozen --no-dev --project "$GITHUB_ACTION_PATH" -- \
+            livingproof-results-github-actions stage "${args[@]}"
+        fi
         echo "stage-dir=$INPUT_STAGE_DIR" >> "$GITHUB_OUTPUT"
 
     - name: Upload results artifact
