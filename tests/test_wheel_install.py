@@ -92,9 +92,13 @@ def test_clean_wheel_install_and_help(tmp_path):
 
 def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_path):
     """Install the built wheel's own requirements at their ``>=`` floors and use the CLI."""
+    import json
     import re
+    import tomllib
     from importlib.metadata import PathDistribution
     from zipfile import ZipFile
+
+    from packaging.version import Version
 
     dist_dir = tmp_path / "dist"
     subprocess.run(
@@ -113,6 +117,33 @@ def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_pat
         assert match, f"expected a plain '>=' floor, got {requirement!r}"
         floors[match.group(1)] = match.group(2)
     assert "livingproof-results" in floors
+    # 2.5.0 is the first livingproof-results release that ships provenance.robot.
+    # A higher floor still passes; the resolved version is not pinned.
+    provenance_robot = Version("2.5.0")
+    declared_floor = Version(floors["livingproof-results"])
+    assert declared_floor >= provenance_robot
+
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    project_entry = next(
+        package
+        for package in lock["package"]
+        if package["name"] == "livingproof-results-github-actions"
+    )
+    locked_spec = next(
+        item["specifier"]
+        for item in project_entry["metadata"]["requires-dist"]
+        if item["name"] == "livingproof-results"
+    )
+    locked_floor_match = re.fullmatch(r">=([0-9][0-9.]*)", locked_spec)
+    assert locked_floor_match, f"expected a plain '>=' floor, got {locked_spec!r}"
+    locked_floor = Version(locked_floor_match.group(1))
+    assert locked_floor >= provenance_robot
+    resolved = next(
+        package["version"]
+        for package in lock["package"]
+        if package["name"] == "livingproof-results"
+    )
+    assert Version(resolved) >= locked_floor
 
     venv_dir = tmp_path / "venv"
     subprocess.run(["uv", "venv", "--python", sys.executable, str(venv_dir)], check=True)
@@ -133,17 +164,25 @@ def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_pat
         ],
         check=True,
     )
-    installed = subprocess.run(
+    schema_probe = subprocess.run(
         [
             str(python),
             "-c",
-            "from importlib.metadata import version; print(version('livingproof-results'))",
+            (
+                "import json; from livingproof_results import schema_text; "
+                "schema = json.loads(schema_text()); "
+                "robot = schema['properties']['provenance']['properties']['robot']; "
+                "assert robot['type'] == 'object'; "
+                "assert 'name' in robot['required']; "
+                "name = robot['properties']['name']; "
+                "assert name['type'] == 'string' and name.get('pattern')"
+            ),
         ],
         capture_output=True,
         text=True,
-        check=True,
-    ).stdout.strip()
-    assert installed == floors["livingproof-results"]
+        check=False,
+    )
+    assert schema_probe.returncode == 0, schema_probe.stderr
 
     cli = [str(bin_dir / "livingproof-results-github-actions")]
     stage_dir = tmp_path / "stage"
@@ -178,3 +217,6 @@ def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_pat
         text=True,
     )
     assert verified.returncode == 0, verified.stderr
+    document = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    robot_name = document["provenance"]["robot"]["name"]
+    assert isinstance(robot_name, str) and robot_name
