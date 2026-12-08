@@ -117,9 +117,9 @@ def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_pat
         assert match, f"expected a plain '>=' floor, got {requirement!r}"
         floors[match.group(1)] = match.group(2)
     assert "livingproof-results" in floors
-    # 2.5.0 is the first livingproof-results release that ships provenance.robot.
-    # A higher floor still passes; the resolved version is not pinned.
-    provenance_robot = Version("2.5.0")
+    # 2.5.3 is the first release whose schema accepts both robot forms.
+    # 2.5.0 through 2.5.2 reject the legacy string. A higher floor still passes.
+    provenance_robot = Version("2.5.3")
     declared_floor = Version(floors["livingproof-results"])
     assert declared_floor >= provenance_robot
 
@@ -164,18 +164,22 @@ def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_pat
         ],
         check=True,
     )
+    # The locked release accepts an object robot and the legacy string form.
     schema_probe = subprocess.run(
         [
-            str(python),
+            sys.executable,
             "-c",
             (
-                "import json; from livingproof_results import schema_text; "
+                "import json, jsonschema; "
+                "from livingproof_results import schema_text; "
                 "schema = json.loads(schema_text()); "
                 "robot = schema['properties']['provenance']['properties']['robot']; "
-                "assert robot['type'] == 'object'; "
-                "assert 'name' in robot['required']; "
-                "name = robot['properties']['name']; "
-                "assert name['type'] == 'string' and name.get('pattern')"
+                "obj = next(b for b in robot['oneOf'] if b.get('type') == 'object'); "
+                "assert 'name' in obj['required']; "
+                "name = obj['properties']['name']; "
+                "assert name['type'] == 'string' and name.get('pattern'); "
+                "jsonschema.validate({'name': 'fixture-bot'}, robot); "
+                "jsonschema.validate('fixture-bot', robot)"
             ),
         ],
         capture_output=True,
