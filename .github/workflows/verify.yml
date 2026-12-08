@@ -94,9 +94,14 @@ jobs:
       - name: List and load uploaded fixture artifact from workflow history via CLI
         env:
           GH_TOKEN: ${{ github.token }}
+          # github.workflow_ref is owner/repo/.github/workflows/<file>@<ref>.
+          # Inside a called workflow it names the caller (release.yml on a push to main).
+          WORKFLOW_REF: ${{ github.workflow_ref }}
         run: |
-          uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --workflow verify.yml --prefix "${{ needs.verify.outputs.artifact-name }}" --json
-          INDEX_PATH="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}" --workflow verify.yml --prefix "${{ needs.verify.outputs.artifact-name }}" --output "${{ runner.temp }}/loaded-fixture-results")"
+          WORKFLOW_FILE="${WORKFLOW_REF%%@*}"
+          WORKFLOW_FILE="${WORKFLOW_FILE##*/}"
+          uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix "${{ needs.verify.outputs.artifact-name }}" --json
+          INDEX_PATH="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix "${{ needs.verify.outputs.artifact-name }}" --output "${{ runner.temp }}/loaded-fixture-results")"
           test "$INDEX_PATH" = "${{ runner.temp }}/loaded-fixture-results/index.json"
           test -f "$INDEX_PATH"
           test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/run.json"
