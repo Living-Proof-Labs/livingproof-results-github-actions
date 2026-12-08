@@ -37,6 +37,21 @@ def test_clean_wheel_install_and_help(tmp_path):
     )
     (wheel,) = dist_dir.glob("livingproof_results_github_actions-*.whl")
 
+    from zipfile import ZipFile
+
+    with ZipFile(wheel) as archive:
+        names = archive.namelist()
+        license_entries = [name for name in names if name.endswith(".dist-info/licenses/LICENSE")]
+        assert len(license_entries) == 1, f"expected dist-info/licenses/LICENSE in {names}"
+        wheel_license = archive.read(license_entries[0]).decode("utf-8")
+        assert "Apache License" in wheel_license
+        assert "Version 2.0" in wheel_license
+        assert wheel_license == (ROOT / "LICENSE").read_text(encoding="utf-8")
+
+        (metadata_entry,) = [name for name in names if name.endswith(".dist-info/METADATA")]
+        metadata_text = archive.read(metadata_entry).decode("utf-8")
+        assert "License-Expression: Apache-2.0" in metadata_text.splitlines()
+
     venv_dir = tmp_path / "venv"
     subprocess.run(["uv", "venv", "--python", sys.executable, str(venv_dir)], check=True)
     bin_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")

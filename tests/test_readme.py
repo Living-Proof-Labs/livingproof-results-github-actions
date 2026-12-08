@@ -96,3 +96,43 @@ def test_readme_matches_the_released_cli():
     assert not missing_examples, (
         f"{missing_examples} missing from Commands section {sorted(commands)}"
     )
+
+
+_REPO_PREFIX = re.compile(
+    r"^https://github\.com/Living-Proof-Labs/livingproof-results-github-actions/"
+    r"(?:blob|tree)/main/([^?#]+)"
+)
+_INLINE_LINK = re.compile(r"!?\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+[\"'][^\"']*[\"'])?\s*\)")
+_REF_DEF = re.compile(r"^\s*\[[^\]]+\]:\s*<?([^\s>]+)>?", re.MULTILINE)
+_HTML_ATTR = re.compile(r"""(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+
+
+def _strip_fenced_blocks(text: str) -> str:
+    return _FENCED_BLOCK.sub("", text)
+
+
+def _extract_readme_targets(text: str) -> list[str]:
+    body = _strip_fenced_blocks(text)
+    targets: list[str] = []
+    targets.extend(match.group(1) for match in _INLINE_LINK.finditer(body))
+    targets.extend(match.group(1) for match in _REF_DEF.finditer(body))
+    targets.extend(match.group(1) for match in _HTML_ATTR.finditer(body))
+    return targets
+
+
+def test_readme_links_are_absolute_and_repo_paths_exist():
+    root = _README.parent
+    targets = _extract_readme_targets(_readme_text())
+    assert targets, "expected links in README.md"
+
+    non_https = [target for target in targets if not target.startswith("https://")]
+    assert not non_https, f"README.md has non-HTTPS or relative link targets: {non_https}"
+
+    missing_paths: list[str] = []
+    for target in targets:
+        match = _REPO_PREFIX.match(target)
+        if match:
+            rel_path = match.group(1).rstrip("/")
+            if not (root / rel_path).exists():
+                missing_paths.append(rel_path)
+    assert not missing_paths, f"README.md links to nonexistent repo paths: {missing_paths}"
