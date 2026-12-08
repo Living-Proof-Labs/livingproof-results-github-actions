@@ -117,9 +117,9 @@ def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_pat
         assert match, f"expected a plain '>=' floor, got {requirement!r}"
         floors[match.group(1)] = match.group(2)
     assert "livingproof-results" in floors
-    # 2.5.0 is the first livingproof-results release that ships provenance.robot.
-    # A higher floor still passes; the resolved version is not pinned.
-    provenance_robot = Version("2.5.0")
+    # 2.5.3 is the first release whose schema accepts both robot forms.
+    # 2.5.0 through 2.5.2 reject the legacy string. A higher floor still passes.
+    provenance_robot = Version("2.5.3")
     declared_floor = Version(floors["livingproof-results"])
     assert declared_floor >= provenance_robot
 
