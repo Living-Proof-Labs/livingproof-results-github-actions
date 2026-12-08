@@ -1,7 +1,31 @@
 {
+  "format": "livingproof-run-result/2.0.0",
   "id": "0193a8f0-0000-7000-8000-000000000001",
-  "timestamp": "2026-12-07T06:00:00Z",
-  "scenario": "hallway-walk",
-  "outcome": "PASS",
-  "robot": "fixture-bot"
+  "trial": {
+    "name": "hallway-walk"
+  },
+  "verdict": "PASS",
+  "started_at": "2026-12-07T06:00:00Z",
+  "provenance": {
+    "robot": "fixture-bot"
+  },
+  "evaluators": [
+    {
+      "id": "fixture-evaluator",
+      "version": "1.0.0",
+      "verdict": "PASS",
+      "artifacts": [
+        "media/sample.txt"
+      ]
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "media/sample.txt",
+      "role": "file",
+      "path": "media/sample.txt",
+      "sha256": "ccf5e95f0fe5ea6d507f8ffa18c4b608653411cd4f045d12faa470988aff02b9",
+      "media_type": "text/plain"
+    }
+  ]
 }

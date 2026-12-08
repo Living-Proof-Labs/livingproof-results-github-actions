@@ -3,6 +3,7 @@
 
 import json
 import re
+import stat
 import tempfile
 import zipfile
 from collections.abc import Callable
@@ -18,7 +19,11 @@ from livingproof_results import (
     MAX_PAGE_LIMIT,
     Page,
     StoreUnavailableError,
-    store,
+    load_run,
+    open_stored_run,
+    rebuild_index,
+    save_run,
+    verify_run,
 )
 
 REPO_PATTERN = re.compile(r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)")
@@ -45,6 +50,18 @@ class _StripAuthOnCrossOriginRedirect(HTTPRedirectHandler):
 
 def _open_request(request: Request, *, timeout: int = 60):
     return build_opener(_StripAuthOnCrossOriginRedirect).open(request, timeout=timeout)
+
+
+def _validate_pagination(limit: int, offset: int) -> tuple[int, int]:
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError(f"limit must be an integer, got {limit!r}.")
+    if limit < 1 or limit > MAX_PAGE_LIMIT:
+        raise ValueError(f"limit must be between 1 and {MAX_PAGE_LIMIT}, got {limit}.")
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise TypeError(f"offset must be an integer, got {offset!r}.")
+    if offset < 0:
+        raise ValueError(f"offset must be >= 0, got {offset}.")
+    return limit, offset
 
 
 def parse_owner_repo(repo_ref: str) -> tuple[str, str]:
@@ -144,7 +161,7 @@ def list_workflow_artifacts_page(
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> Page[dict[str, Any]]:
     """List artifacts attached to historical runs of ``workflow`` in ``owner/repo``."""
-    valid_limit, valid_offset = store.validate_pagination(limit, offset)
+    valid_limit, valid_offset = _validate_pagination(limit, offset)
     fetch = json_fetcher or _github_get_json
     workflow_id = resolve_workflow_id(owner, repo, workflow, token, json_fetcher=fetch)
     runs_url = (
@@ -205,7 +222,7 @@ def list_artifacts_page(
     fetcher: Callable[[str, str, str], dict[str, Any]] | None = None,
 ) -> Page[dict[str, Any]]:
     """List GitHub Actions artifacts for ``owner/repo`` with pagination."""
-    valid_limit, valid_offset = store.validate_pagination(limit, offset)
+    valid_limit, valid_offset = _validate_pagination(limit, offset)
     if fetcher is not None:
         payload = fetcher(owner, repo, token)
     else:
@@ -248,81 +265,118 @@ def download_artifact_zip(owner: str, repo: str, artifact_id: str, token: str) -
     return _github_get(url, token, accept="application/vnd.github+json")
 
 
+def _stored_run_ids(source_dir: Path) -> list[str]:
+    """Return the name of every run folder under ``source_dir/runs/``, sorted.
+
+    Read-only: ``index.json`` is neither trusted nor rewritten, so a run missing from a
+    stale index is still found. Files and dot-named entries (such as the store's own
+    ``.incoming-*`` staging folders) are not runs. Every folder returned is then loaded
+    and verified by ``load_run``, so a folder that is not a valid run is refused, not skipped.
+    """
+    runs_dir = source_dir / "runs"
+    if not runs_dir.is_dir():
+        return []
+    return sorted(
+        entry.name
+        for entry in runs_dir.iterdir()
+        if entry.is_dir() and not entry.name.startswith(".")
+    )
+
+
+def _save_all_or_none(store_dir: Path, folders: list[Path]) -> list[Path]:
+    """Check the whole batch before saving any run, then ``save_run`` each folder.
+
+    Every folder must verify, hold the run its folder name says, appear once, and not
+    collide with a different run already stored under the same id. Only then is anything
+    saved, so a refused batch leaves ``store_dir`` unchanged.
+    """
+    seen: set[str] = set()
+    for folder in folders:
+        run = verify_run(folder)
+        if run.id != folder.name:
+            raise ValueError(f"Run folder {folder.name!r} holds run {run.id!r} in run.json.")
+        if run.id in seen:
+            raise ValueError(f"Run {run.id!r} appears more than once in this batch.")
+        seen.add(run.id)
+        try:
+            stored = open_stored_run(store_dir, run.id)
+        except FileNotFoundError:
+            continue
+        if (stored.folder / "run.json").read_bytes() != (folder / "run.json").read_bytes():
+            raise FileExistsError(
+                f"A different run {run.id!r} is already stored at {stored.folder}."
+            )
+    return [save_run(store_dir, folder) for folder in folders]
+
+
 def stage_results(
     source_dir: Path,
     stage_dir: Path,
     *,
     run_id: str | None = None,
 ) -> Path:
-    """Stage canonical results from ``source_dir`` into ``stage_dir`` for artifact upload."""
+    """Stage whole run folders from ``source_dir`` into ``stage_dir`` for artifact upload.
+
+    Every run is loaded with ``load_run`` (which verifies it) and the whole batch is checked
+    before anything is saved, so a refused stage leaves ``stage_dir`` untouched.
+    """
     if not source_dir.is_dir():
         raise FileNotFoundError(f"Source results directory does not exist: {source_dir}")
 
-    if run_id is not None:
-        run_ids = [store.validate_run_id(run_id)]
-        store.run_dir(source_dir, run_ids[0], must_exist=True)
-    else:
-        run_ids = store._all_run_ids(source_dir)
-        if not run_ids:
-            raise FileNotFoundError(f"No runs found in {source_dir / 'runs'}.")
+    run_ids = [run_id] if run_id is not None else _stored_run_ids(source_dir)
+    if not run_ids:
+        raise FileNotFoundError(f"No runs found in {source_dir / 'runs'}.")
 
-    store.init_store(stage_dir)
-    for rid in run_ids:
-        payload = store.load_run(source_dir, rid)
-        store.save_run(stage_dir, rid, payload)
-        for rel_file in store._all_run_files(source_dir, rid):
-            src_file = store.file_path(source_dir, rid, rel_file, must_exist=True)
-            store.save_file(stage_dir, rid, src_file, rel_file)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        folders = [
+            load_run(source_dir, rid, Path(tmp_dir) / str(n) / rid) for n, rid in enumerate(run_ids)
+        ]
+        _save_all_or_none(stage_dir, folders)
     return stage_dir
 
 
-def materialize_results_zip(archive_bytes: bytes, output_dir: Path) -> list[str]:
-    """Extract ``runs/<id>/run.json`` and payload files, then rebuild indexes."""
-    store.init_store(output_dir)
+def _safe_archive_parts(name: str, info: zipfile.ZipInfo) -> tuple[str, ...]:
+    parts = tuple(name.split("/"))
+    if (
+        "\\" in name
+        or any(part in ("", ".", "..") for part in parts)
+        or stat.S_ISLNK(info.external_attr >> 16)
+    ):
+        raise ValueError(f"Unsafe archive entry path: {name!r}")
+    return parts
 
-    runs_payloads: dict[str, dict[str, Any]] = {}
-    run_files: list[tuple[str, str, bytes]] = []
 
+def _extract_run_folders(archive_bytes: bytes, root: Path) -> list[Path]:
+    """Extract each ``runs/<id>/...`` entry of the archive under ``root``; return the folders."""
     with zipfile.ZipFile(BytesIO(archive_bytes)) as archive:
         for info in archive.infolist():
-            if info.is_dir():
+            parts = _safe_archive_parts(info.filename.rstrip("/"), info)
+            if info.is_dir() or len(parts) < 3 or parts[0] != "runs":
                 continue
-            member = PurePosixPath(info.filename)
-            if member.is_absolute() or ".." in member.parts:
-                raise ValueError(f"Unsafe archive entry path: {info.filename!r}")
-            if len(member.parts) < 3 or member.parts[0] != "runs":
-                continue
-            run_id = store.validate_run_id(member.parts[1])
-            rel_inside_run = PurePosixPath(*member.parts[2:]).as_posix()
-            if rel_inside_run == "run.json":
-                payload = json.loads(archive.read(info).decode("utf-8"))
-                if not isinstance(payload, dict):
-                    raise TypeError(f"Expected a JSON object in {info.filename!r}.")
-                runs_payloads[run_id] = payload
-            elif rel_inside_run == "index.json":
-                continue
-            else:
-                run_files.append((run_id, rel_inside_run, archive.read(info)))
+            target = root.joinpath(*parts)
+            if target.exists():
+                raise ValueError(f"Duplicate archive entry: {info.filename!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(archive.read(info))
+    runs_root = root / "runs"
+    return (
+        sorted(path for path in runs_root.iterdir() if path.is_dir()) if runs_root.is_dir() else []
+    )
 
-    if not runs_payloads:
-        raise ValueError("Artifact archive contained no runs/<id>/run.json entries.")
 
-    for run_id, payload in sorted(runs_payloads.items()):
-        store.save_run(output_dir, run_id, payload)
+def materialize_results_zip(archive_bytes: bytes, output_dir: Path) -> list[Path]:
+    """Save every ``runs/<id>/`` folder in the archive into ``output_dir`` with ``save_run``.
 
-    if run_files:
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            tmp_root = Path(tmp_dir)
-            for idx, (run_id, rel_path, content) in enumerate(run_files):
-                if run_id not in runs_payloads:
-                    raise ValueError(
-                        f"Archive contains file {rel_path!r} for run {run_id!r} without run.json."
-                    )
-                staged_tmp = tmp_root / f"blob-{idx}"
-                staged_tmp.write_bytes(content)
-                store.save_file(output_dir, run_id, staged_tmp, rel_path)
-
-    return sorted(runs_payloads)
+    The whole batch is checked first (``run.json`` schema, safe paths, every SHA-256, no
+    unlisted files, folder name, duplicates and id collisions with ``output_dir``), so a bad
+    archive leaves ``output_dir`` unchanged.
+    Returns the stored run folders, sorted by id.
+    """
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        folders = _extract_run_folders(archive_bytes, Path(tmp_dir))
+        if not folders:
+            raise ValueError("Artifact archive contained no runs/<id>/run.json entries.")
+        return _save_all_or_none(output_dir, folders)
 
 
 def load_artifact(
@@ -334,13 +388,11 @@ def load_artifact(
     """Download one GitHub Actions artifact and materialize the standard Results folder."""
     owner, repo, artifact_id = parse_run_ref(run_ref)
     archive_bytes = (fetcher or download_artifact_zip)(owner, repo, artifact_id, token)
-    loaded_ids = materialize_results_zip(archive_bytes, output_dir)
+    stored = materialize_results_zip(archive_bytes, output_dir)
     return {
-        "index": str(store.index_path(output_dir)),
-        "runs": loaded_ids,
-        "run_indexes": {
-            rid: str(store.run_index_path(output_dir, rid, must_exist=True)) for rid in loaded_ids
-        },
+        "index": str(rebuild_index(output_dir)),
+        "runs": [folder.name for folder in stored],
+        "manifests": {folder.name: str(folder / "run.json") for folder in stored},
     }
 
 

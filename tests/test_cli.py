@@ -1,37 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
-import zipfile
-from io import BytesIO
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
-from livingproof_results import StoreUnavailableError, store
+from livingproof_results import StoreUnavailableError, save_run
 
+from conftest import FIXTURE_RUN_ID, FIXTURE_STORE, make_run, snapshot
 from livingproof_results_github_actions import adapter
 from livingproof_results_github_actions.cli import results_github_actions
-
-FIXTURE_RUN_ID = "0193a8f0-0000-7000-8000-000000000001"
-
-
-def _artifact_zip_bytes() -> bytes:
-    buf = BytesIO()
-    with zipfile.ZipFile(buf, "w") as archive:
-        archive.writestr(
-            f"runs/{FIXTURE_RUN_ID}/run.json",
-            json.dumps(
-                {
-                    "id": FIXTURE_RUN_ID,
-                    "timestamp": "2026-12-07T06:00:00Z",
-                    "scenario": "hallway-walk",
-                    "outcome": "PASS",
-                }
-            ),
-        )
-        archive.writestr(
-            f"runs/{FIXTURE_RUN_ID}/media/camera.mp4",
-            b"mp4-bytes",
-        )
-    return buf.getvalue()
 
 
 def test_help_lists_subcommands():
@@ -42,13 +19,14 @@ def test_help_lists_subcommands():
         assert name in res.output
 
 
-def test_load_materializes_results_folder_and_returns_index_path(tmp_path, monkeypatch):
+def test_load_materializes_results_folder_and_returns_index_path(
+    tmp_path, monkeypatch, fixture_archive
+):
     secret = "ghp_super_secret_token_value"
-    zip_bytes = _artifact_zip_bytes()
 
     def fake_fetch(owner, repo, artifact_id, token):
         assert (owner, repo, artifact_id, token) == ("Living-Proof-Labs", "demo", "42", secret)
-        return zip_bytes
+        return fixture_archive
 
     monkeypatch.setattr(adapter, "download_artifact_zip", fake_fetch)
     runner = CliRunner()
@@ -60,17 +38,42 @@ def test_load_materializes_results_folder_and_returns_index_path(tmp_path, monke
     )
     assert res.exit_code == 0, res.output
     assert secret not in res.output
-    returned_index = Path(res.output.strip())
-    assert returned_index == out_dir / "index.json"
-    assert returned_index.is_file()
-    assert (out_dir / "runs" / FIXTURE_RUN_ID / "run.json").is_file()
-    assert (out_dir / "runs" / FIXTURE_RUN_ID / "media" / "camera.mp4").read_bytes() == b"mp4-bytes"
-    index = json.loads(returned_index.read_text(encoding="utf-8"))
-    assert [entry["id"] for entry in index["runs"]] == [FIXTURE_RUN_ID]
-    run_index = json.loads(
-        (out_dir / "runs" / FIXTURE_RUN_ID / "index.json").read_text(encoding="utf-8")
+    assert Path(res.output.strip()) == out_dir / "index.json"
+    assert snapshot(out_dir) == snapshot(FIXTURE_STORE)
+
+    json_dir = tmp_path / "json-results"
+    json_res = runner.invoke(
+        results_github_actions,
+        ["load", "Living-Proof-Labs/demo#42", "--output", str(json_dir), "--json"],
+        env={"GH_TOKEN": secret},
     )
-    assert run_index["files"] == ["media/camera.mp4"]
+    assert json_res.exit_code == 0, json_res.output
+    assert json.loads(json_res.output) == {
+        "index": str(json_dir / "index.json"),
+        "runs": [FIXTURE_RUN_ID],
+        "manifests": {FIXTURE_RUN_ID: str(json_dir / "runs" / FIXTURE_RUN_ID / "run.json")},
+    }
+
+
+def test_load_reports_a_different_stored_run_with_the_same_id_as_an_error(
+    tmp_path, monkeypatch, fixture_archive
+):
+    other = tmp_path / "other"
+    make_run(other, b"not the fixture payload", run_id=FIXTURE_RUN_ID)
+    out_dir = tmp_path / "results"
+    save_run(out_dir, other)
+    before = snapshot(out_dir)
+
+    monkeypatch.setattr(adapter, "download_artifact_zip", lambda *_a: fixture_archive)
+    res = CliRunner().invoke(
+        results_github_actions,
+        ["load", "Living-Proof-Labs/demo#42", "--output", str(out_dir)],
+        env={"GH_TOKEN": "tok"},
+    )
+    assert res.exit_code != 0
+    assert "already stored" in res.output
+    assert "Traceback" not in res.output
+    assert snapshot(out_dir) == before
 
 
 def test_load_missing_token_fails_without_secret_leak(tmp_path):
@@ -87,7 +90,8 @@ def test_load_missing_token_fails_without_secret_leak(tmp_path):
 def test_stage_and_list_cli(tmp_path, monkeypatch):
     runner = CliRunner()
     src_dir = tmp_path / "src-store"
-    store.save_run(src_dir, FIXTURE_RUN_ID, {"id": FIXTURE_RUN_ID})
+    make_run(tmp_path / "run", b"cli payload", run_id=FIXTURE_RUN_ID)
+    save_run(src_dir, tmp_path / "run")
     stage_dir = tmp_path / "staged"
 
     stage_res = runner.invoke(
@@ -96,6 +100,10 @@ def test_stage_and_list_cli(tmp_path, monkeypatch):
     )
     assert stage_res.exit_code == 0, stage_res.output
     assert Path(json.loads(stage_res.output)["index"]).is_file()
+    assert snapshot(stage_dir) == snapshot(src_dir)
+    assert (stage_dir / "runs" / FIXTURE_RUN_ID / "media" / "evidence.bin").read_bytes() == (
+        b"cli payload"
+    )
 
     def fake_list_page(owner, repo, token, **_kwargs):
         raise StoreUnavailableError(
@@ -129,7 +137,7 @@ def test_list_and_load_with_workflow_cli(tmp_path, monkeypatch):
         return {
             "index": str(output_dir / "index.json"),
             "runs": [FIXTURE_RUN_ID],
-            "run_indexes": {},
+            "manifests": {},
         }
 
     monkeypatch.setattr(adapter, "list_workflow_artifacts_page", fake_wf_list)
@@ -152,3 +160,31 @@ def test_list_and_load_with_workflow_cli(tmp_path, monkeypatch):
     )
     assert load_res.exit_code == 0, load_res.output
     assert load_res.output.strip() == str(out_dir / "index.json")
+
+
+@pytest.mark.parametrize(
+    ("corrupt", "message"),
+    [
+        ("{not json", "not valid JSON"),
+        (json.dumps({"id": FIXTURE_RUN_ID, "outcome": "PASS"}), "failed verification"),
+    ],
+    ids=["invalid-json", "schema-invalid"],
+)
+def test_stage_refuses_a_corrupt_source_run_json_cleanly(tmp_path, corrupt, message):
+    source = tmp_path / "source"
+    make_run(tmp_path / "run", b"payload", run_id=FIXTURE_RUN_ID)
+    save_run(source, tmp_path / "run")
+    (source / "runs" / FIXTURE_RUN_ID / "run.json").write_text(corrupt, encoding="utf-8")
+    before = snapshot(source)
+
+    stage_dir = tmp_path / "stage"
+    res = CliRunner().invoke(
+        results_github_actions, ["stage", "--source", str(source), "--output", str(stage_dir)]
+    )
+    assert res.exit_code == 1
+    assert isinstance(res.exception, SystemExit)
+    assert "Traceback" not in res.output
+    assert res.output.startswith("Error: ")
+    assert message in res.output
+    assert not stage_dir.exists()
+    assert snapshot(source) == before

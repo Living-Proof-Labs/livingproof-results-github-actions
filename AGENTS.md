@@ -8,7 +8,7 @@ Resolved adoption commit: `d8192d8af6d671de422b9ea2ae0105ab43bf877f`.
 Local additions:
 - This repository provides the `livingproof-results-github-actions`
   distribution and its `results-github-actions` entry point under
-  `livingproof.capability.commands`.
+  `livingproof.commands`.
 - Do not depend on the `livingproof` umbrella CLI.
 - Retrieve explicitly selected GitHub Actions artifacts with caller-supplied
   credentials (never log tokens) and materialize the standard Results folder.

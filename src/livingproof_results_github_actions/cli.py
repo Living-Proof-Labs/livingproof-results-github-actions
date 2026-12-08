@@ -170,7 +170,7 @@ def load_command(
             )
         else:
             result = adapter.load_artifact(target, output_dir, token)
-    except (FileNotFoundError, StoreUnavailableError, ValueError, TypeError, RuntimeError) as exc:
+    except (OSError, StoreUnavailableError, ValueError, TypeError, RuntimeError) as exc:
         raise click.ClickException(str(exc)) from exc
 
     if as_json:

@@ -12,13 +12,13 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
     "click>=8.1",
-    "livingproof-results>=1.6.0",
+    "livingproof-results>=2.0.1",
 ]
 
 [project.scripts]
 livingproof-results-github-actions = "livingproof_results_github_actions.cli:results_github_actions"
 
-[project.entry-points."livingproof.capability.commands"]
+[project.entry-points."livingproof.commands"]
 results-github-actions = "livingproof_results_github_actions.cli:results_github_actions"
 
 [dependency-groups]
