@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 from click.testing import CliRunner
@@ -74,6 +75,25 @@ def test_load_reports_a_different_stored_run_with_the_same_id_as_an_error(
     assert "already stored" in res.output
     assert "Traceback" not in res.output
     assert snapshot(out_dir) == before
+
+
+def test_load_reports_a_missing_artifact_after_retries_without_a_traceback(tmp_path, monkeypatch):
+    def always_404(_request, timeout=60):
+        raise HTTPError("https://api.github.com/x", 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(adapter, "_open_request", always_404)
+    monkeypatch.setattr(adapter, "_sleep", lambda _seconds: None)
+    res = CliRunner().invoke(
+        results_github_actions,
+        ["load", "Living-Proof-Labs/livingproof#16173030083", "--output", str(tmp_path / "out")],
+        env={"GH_TOKEN": "secret-tok"},
+    )
+    assert res.exit_code != 0
+    assert "Traceback" not in res.output
+    assert "artifact 16173030083" in res.output
+    assert "after 6 attempts" in res.output
+    assert "secret-tok" not in res.output
+    assert not (tmp_path / "out").exists()
 
 
 def test_load_missing_token_fails_without_secret_leak(tmp_path):

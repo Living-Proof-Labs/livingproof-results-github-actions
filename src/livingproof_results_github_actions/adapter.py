@@ -4,12 +4,14 @@
 import json
 import re
 import stat
+import sys
 import tempfile
+import time
 import zipfile
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -33,6 +35,37 @@ REF_PATTERN = re.compile(
 )
 
 _TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
+# Six zip attempts, pausing 2 + 4 + 8 + 16 + 30 = 60 seconds between them.
+# Only the artifact zip GET retries. GitHub can 404 that URL for a few seconds
+# after the artifact id already exists; a 404 from the workflow or artifact
+# list APIs is a real miss and still fails on the first response. 429 and
+# 500/502/503/504 are the transient codes already mapped to
+# StoreUnavailableError. Other 4xx, such as 403, fail immediately.
+_ARTIFACT_DOWNLOAD_ATTEMPTS = 6
+_ARTIFACT_DOWNLOAD_BACKOFF_SECONDS = (2, 4, 8, 16, 30)
+
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _artifact_zip_retries_status(code: int) -> bool:
+    if code == 404:
+        return True
+    if code in {500, 502, 503, 504}:
+        return True
+    return code == 429
+
+
+def _log_download_attempt(artifact_id: str, attempt: int, detail: str) -> None:
+    print(
+        (
+            f"GitHub artifact {artifact_id} download attempt "
+            f"{attempt}/{_ARTIFACT_DOWNLOAD_ATTEMPTS}: {detail}"
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 class _StripAuthOnCrossOriginRedirect(HTTPRedirectHandler):
@@ -90,7 +123,7 @@ def _require_token(token: str) -> str:
     return stripped
 
 
-def _github_get(url: str, token: str, *, accept: str) -> bytes:
+def _read_github(url: str, token: str, *, accept: str) -> bytes:
     auth_token = _require_token(token)
     request = Request(
         url,
@@ -100,22 +133,35 @@ def _github_get(url: str, token: str, *, accept: str) -> bytes:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    try:
-        with _open_request(request, timeout=60) as response:
-            return response.read()
-    except HTTPError as exc:
-        if exc.code == 404:
-            raise FileNotFoundError(f"GitHub Actions resource not found ({url}).") from None
-        if exc.code in _TRANSIENT_HTTP_CODES:
-            raise StoreUnavailableError(
-                f"GitHub Actions API temporarily unavailable (HTTP {exc.code}); retry later."
-            ) from None
-        raise RuntimeError(f"GitHub Actions API request failed with HTTP {exc.code}.") from None
-    except (URLError, TimeoutError) as exc:
-        reason = getattr(exc, "reason", str(exc))
+    with _open_request(request, timeout=60) as response:
+        return response.read()
+
+
+def _raise_terminal_http(exc: HTTPError, url: str) -> NoReturn:
+    if exc.code == 404:
+        raise FileNotFoundError(f"GitHub Actions resource not found ({url}).") from None
+    if exc.code in _TRANSIENT_HTTP_CODES:
         raise StoreUnavailableError(
-            f"GitHub Actions API unavailable ({reason}); retry later."
+            f"GitHub Actions API temporarily unavailable (HTTP {exc.code}); retry later."
         ) from None
+    raise RuntimeError(f"GitHub Actions API request failed with HTTP {exc.code}.") from None
+
+
+def _raise_terminal_transport(exc: URLError | TimeoutError) -> NoReturn:
+    reason = getattr(exc, "reason", str(exc))
+    raise StoreUnavailableError(
+        f"GitHub Actions API unavailable ({reason}); retry later."
+    ) from None
+
+
+def _github_get(url: str, token: str, *, accept: str) -> bytes:
+    """One GET. A 404 fails immediately; this path does not retry."""
+    try:
+        return _read_github(url, token, accept=accept)
+    except HTTPError as exc:
+        _raise_terminal_http(exc, url)
+    except (URLError, TimeoutError) as exc:
+        _raise_terminal_transport(exc)
 
 
 def _github_get_json(url: str, token: str) -> dict[str, Any]:
@@ -259,10 +305,56 @@ def list_artifacts_page(
     )
 
 
-def download_artifact_zip(owner: str, repo: str, artifact_id: str, token: str) -> bytes:
-    """Download an artifact zip from GitHub Actions using caller-supplied credentials."""
+def download_artifact_zip(
+    owner: str,
+    repo: str,
+    artifact_id: str,
+    token: str,
+    *,
+    sleeper: Callable[[float], None] | None = None,
+) -> bytes:
+    """Download an artifact zip, retrying a just-uploaded 404 and transient failures.
+
+    The zip URL is the only GET that retries. ``sleeper`` defaults to the
+    module-level ``_sleep`` (``time.sleep``).
+    """
     url = f"https://api.github.com/repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip"
-    return _github_get(url, token, accept="application/vnd.github+json")
+    pause = _sleep if sleeper is None else sleeper
+    accept = "application/vnd.github+json"
+    for attempt in range(1, _ARTIFACT_DOWNLOAD_ATTEMPTS + 1):
+        try:
+            body = _read_github(url, token, accept=accept)
+        except HTTPError as exc:
+            if _artifact_zip_retries_status(exc.code) and attempt < _ARTIFACT_DOWNLOAD_ATTEMPTS:
+                delay = _ARTIFACT_DOWNLOAD_BACKOFF_SECONDS[attempt - 1]
+                _log_download_attempt(
+                    artifact_id, attempt, f"HTTP {exc.code}; retrying in {delay}s"
+                )
+                pause(delay)
+                continue
+            _log_download_attempt(artifact_id, attempt, f"HTTP {exc.code}")
+            if exc.code == 404 and _artifact_zip_retries_status(404):
+                raise FileNotFoundError(
+                    f"GitHub Actions artifact {artifact_id} was not found at {url} "
+                    f"after {attempt} attempts."
+                ) from None
+            _raise_terminal_http(exc, url)
+        except (URLError, TimeoutError) as exc:
+            if attempt < _ARTIFACT_DOWNLOAD_ATTEMPTS:
+                delay = _ARTIFACT_DOWNLOAD_BACKOFF_SECONDS[attempt - 1]
+                reason = getattr(exc, "reason", str(exc))
+                _log_download_attempt(
+                    artifact_id,
+                    attempt,
+                    f"unavailable ({reason}); retrying in {delay}s",
+                )
+                pause(delay)
+                continue
+            _log_download_attempt(artifact_id, attempt, "unavailable")
+            _raise_terminal_transport(exc)
+        _log_download_attempt(artifact_id, attempt, "HTTP 200")
+        return body
+    raise AssertionError("artifact download retry loop exited without a result")
 
 
 def _stored_run_ids(source_dir: Path) -> list[str]:

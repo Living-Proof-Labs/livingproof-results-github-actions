@@ -431,7 +431,163 @@ def test_list_artifacts_pagination_and_filtering():
     assert page.items[0]["run_ref"] == "Living-Proof-Labs/demo#1"
 
 
+class _HttpBody:
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    def read(self) -> bytes:
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        return False
+
+
+_ARTIFACT_ID = "16173030083"
+_ZIP_URL = (
+    "https://api.github.com/repos/Living-Proof-Labs/livingproof/actions/artifacts/"
+    f"{_ARTIFACT_ID}/zip"
+)
+
+
+def _scripted_http(monkeypatch, statuses: list[int], body: bytes = b"zip-ok") -> list[str]:
+    """Install a fake opener that returns each status, then ``body`` for 200."""
+    calls: list[str] = []
+    pending = list(statuses)
+
+    def fake_open(request, timeout=60):
+        calls.append(request.full_url)
+        if not pending:
+            raise AssertionError(f"unexpected extra GET {request.full_url}")
+        code = pending.pop(0)
+        if code == 200:
+            return _HttpBody(body)
+        raise HTTPError(request.full_url, code, "status", {}, None)
+
+    monkeypatch.setattr(adapter, "_open_request", fake_open)
+    return calls
+
+
+def _download(sleeper):
+    return adapter.download_artifact_zip(
+        "Living-Proof-Labs",
+        "livingproof",
+        _ARTIFACT_ID,
+        "secret-tok",
+        sleeper=sleeper,
+    )
+
+
+def test_artifact_download_retries_404_then_200(monkeypatch):
+    calls = _scripted_http(monkeypatch, [404, 200])
+    sleeps: list[float] = []
+    assert _download(sleeps.append) == b"zip-ok"
+    assert calls == [_ZIP_URL, _ZIP_URL]
+    assert sleeps == [2]
+
+
+def test_artifact_download_retries_503_then_200(monkeypatch):
+    calls = _scripted_http(monkeypatch, [503, 200])
+    sleeps: list[float] = []
+    assert _download(sleeps.append) == b"zip-ok"
+    assert calls == [_ZIP_URL, _ZIP_URL]
+    assert sleeps == [2]
+
+
+def test_artifact_download_retries_429_then_200(monkeypatch):
+    calls = _scripted_http(monkeypatch, [429, 200])
+    sleeps: list[float] = []
+    assert _download(sleeps.append) == b"zip-ok"
+    assert calls == [_ZIP_URL, _ZIP_URL]
+    assert sleeps == [2]
+
+
+def test_artifact_download_retries_a_connection_error_then_200(monkeypatch):
+    calls: list[str] = []
+    steps = ["drop", "ok"]
+
+    def fake_open(request, timeout=60):
+        calls.append(request.full_url)
+        if steps.pop(0) == "drop":
+            raise URLError("connection reset")
+        return _HttpBody(b"zip-ok")
+
+    monkeypatch.setattr(adapter, "_open_request", fake_open)
+    sleeps: list[float] = []
+    assert _download(sleeps.append) == b"zip-ok"
+    assert calls == [_ZIP_URL, _ZIP_URL]
+    assert sleeps == [2]
+
+
+def test_persistent_404_stops_after_six_attempts(monkeypatch):
+    calls: list[str] = []
+
+    def always_404(request, timeout=60):
+        calls.append(request.full_url)
+        raise HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(adapter, "_open_request", always_404)
+    sleeps: list[float] = []
+    with pytest.raises(FileNotFoundError):
+        _download(sleeps.append)
+    assert len(calls) == 6
+    assert sleeps == [2, 4, 8, 16, 30]
+
+
+def test_persistent_404_names_the_artifact_and_attempt_count(monkeypatch):
+    def always_404(request, timeout=60):
+        raise HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(adapter, "_open_request", always_404)
+    with pytest.raises(FileNotFoundError, match=r"after 6 attempts") as caught:
+        _download(lambda _seconds: None)
+    message = str(caught.value)
+    assert f"artifact {_ARTIFACT_ID}" in message
+    assert _ZIP_URL in message
+    assert "secret-tok" not in message
+
+
+def test_http_403_fails_on_the_first_attempt_without_sleep(monkeypatch):
+    calls: list[str] = []
+
+    def always_403(request, timeout=60):
+        calls.append(request.full_url)
+        raise HTTPError(request.full_url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(adapter, "_open_request", always_403)
+    sleeps: list[float] = []
+    with pytest.raises(RuntimeError, match=r"GitHub Actions API request failed with HTTP 403\."):
+        _download(sleeps.append)
+    assert sleeps == []
+    assert calls == [_ZIP_URL]
+
+
+def test_each_artifact_download_attempt_is_logged(monkeypatch, capsys):
+    _scripted_http(monkeypatch, [404, 200])
+    _download(lambda _seconds: None)
+    err = capsys.readouterr().err
+    assert err.splitlines() == [
+        f"GitHub artifact {_ARTIFACT_ID} download attempt 1/6: HTTP 404; retrying in 2s",
+        f"GitHub artifact {_ARTIFACT_ID} download attempt 2/6: HTTP 200",
+    ]
+    assert "secret-tok" not in err
+
+
+def test_json_get_does_not_retry_a_404(monkeypatch):
+    calls = _scripted_http(monkeypatch, [404])
+    sleeps: list[float] = []
+    monkeypatch.setattr(adapter, "_sleep", sleeps.append)
+    with pytest.raises(FileNotFoundError, match=r"GitHub Actions resource not found"):
+        adapter._github_get(_ZIP_URL, "secret-tok", accept="application/vnd.github+json")
+    assert calls == [_ZIP_URL]
+    assert sleeps == []
+
+
 def test_github_get_maps_transient_errors_to_store_unavailable(monkeypatch):
+    monkeypatch.setattr(adapter, "_sleep", lambda _seconds: None)
+
     def fake_open_503(_req, timeout=60):
         raise HTTPError("https://api.github.com/x", 503, "Service Unavailable", {}, None)
 
