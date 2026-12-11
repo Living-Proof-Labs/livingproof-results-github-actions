@@ -15,9 +15,11 @@ inputs:
     required: false
     default: livingproof-results-${{ github.run_id }}-${{ github.run_attempt }}
   retention-days:
-    description: Number of days to retain the uploaded results artifact.
+    description: >-
+      Number of days to retain the uploaded results artifact. GitHub artifacts
+      are temporary storage; set a longer value only when a caller needs it.
     required: false
-    default: '30'
+    default: '14'
   stage-dir:
     description: Local staging directory path before artifact upload.
     required: false
