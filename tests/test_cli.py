@@ -208,3 +208,43 @@ def test_stage_refuses_a_corrupt_source_run_json_cleanly(tmp_path, corrupt, mess
     assert message in res.output
     assert not stage_dir.exists()
     assert snapshot(source) == before
+
+
+def _drop_role(manifest: dict, role: str) -> None:
+    manifest["artifacts"][0]["role"] = role
+
+
+def _add_unknown_key(manifest: dict, _role: str) -> None:
+    manifest["x_unknown"] = "extra"
+
+
+@pytest.mark.parametrize(
+    ("edit", "value", "message"),
+    [
+        (_drop_role, "image", "'image' is not valid"),
+        (_drop_role, "log", "'log' is not valid"),
+        (_drop_role, "trial", "'trial' is not valid"),
+        (_add_unknown_key, "", "'x_unknown' was unexpected"),
+    ],
+    ids=["role-image", "role-log", "role-trial", "unknown-run-json-key"],
+)
+def test_stage_refuses_run_folders_that_results_2_accepted(tmp_path, edit, value, message):
+    source = tmp_path / "source"
+    make_run(tmp_path / "run", b"payload", run_id=FIXTURE_RUN_ID)
+    save_run(source, tmp_path / "run")
+    run_json = source / "runs" / FIXTURE_RUN_ID / "run.json"
+    manifest = json.loads(run_json.read_text(encoding="utf-8"))
+    edit(manifest, value)
+    run_json.write_text(json.dumps(manifest), encoding="utf-8")
+    before = snapshot(source)
+
+    stage_dir = tmp_path / "stage"
+    res = CliRunner().invoke(
+        results_github_actions, ["stage", "--source", str(source), "--output", str(stage_dir)]
+    )
+    assert res.exit_code == 1, res.output
+    assert "Traceback" not in res.output
+    assert "failed verification" in res.output
+    assert message in res.output
+    assert not stage_dir.exists()
+    assert snapshot(source) == before
