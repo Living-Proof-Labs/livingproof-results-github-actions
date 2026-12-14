@@ -114,8 +114,8 @@ jobs:
           test "${{ needs.verify.outputs.artifact-name }}" = "livingproof-results-0193a8f0-0000-7000-8000-000000000001-r1"
           # The broad prefix lists both the new run-UUID name and the legacy-style name.
           BROAD="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix livingproof-results- --json)"
-          grep -F "${{ needs.verify.outputs.artifact-name }}" <<<"$BROAD"
-          grep -F "${{ needs.verify.outputs.legacy-artifact-name }}" <<<"$BROAD"
+          printf '%s' "$BROAD" | grep -F "${{ needs.verify.outputs.artifact-name }}"
+          printf '%s' "$BROAD" | grep -F "${{ needs.verify.outputs.legacy-artifact-name }}"
           INDEX_PATH="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix "${{ needs.verify.outputs.artifact-name }}" --output "${{ runner.temp }}/loaded-fixture-results")"
           test "$INDEX_PATH" = "${{ runner.temp }}/loaded-fixture-results/index.json"
           test -f "$INDEX_PATH"
