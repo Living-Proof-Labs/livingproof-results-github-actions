@@ -17,8 +17,14 @@ def make_run(folder: Path, payload: bytes = b"evidence", *, run_id: str | None =
     source = folder.parent / f"{folder.name}-evidence.bin"
     source.write_bytes(payload)
     writer = RunWriter(folder, run_id=run_id)
-    artifact = writer.add_file(source, "file", dest="media/evidence.bin")
-    writer.add_evaluator("demo", version="1.0.0", verdict="PASS", artifacts=[artifact])
+    writer.add_file(
+        source,
+        "file",
+        title="Evidence",
+        description="Evidence bytes for the store adapter tests.",
+        dest="media/evidence.bin",
+    )
+    writer.add_evaluator("demo", title="Demo", version="1.0.0", verdict="PASS")
     writer.finish(trial="demo-trial", verdict="PASS", started_at="2026-12-07T06:00:00Z")
     return writer.id
 

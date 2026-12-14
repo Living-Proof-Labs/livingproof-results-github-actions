@@ -710,3 +710,109 @@ def test_a_bad_run_later_in_the_archive_stops_the_earlier_runs_being_saved(tmp_p
     with pytest.raises(ValueError, match="sha256 mismatch"):
         adapter.materialize_results_zip(_zip(entries), out)
     assert not out.exists()
+
+
+_RESULTS_3_MANIFEST = {
+    "format": "livingproof-run-result/2.0.0",
+    "id": FIXTURE_RUN_ID,
+    "trial": {"name": "hallway-walk"},
+    "verdict": "PASS",
+    "started_at": "2026-12-07T06:00:00Z",
+    "provenance": {"robot": {"name": "fixture-bot"}},
+    "evaluators": [
+        {
+            "id": "fixture-evaluator",
+            "version": "1.0.0",
+            "verdict": "PASS",
+            "artifacts": ["media/sample.txt"],
+        }
+    ],
+    "artifacts": [
+        {
+            "id": "media/sample.txt",
+            "role": "file",
+            "path": "media/sample.txt",
+            "sha256": "ccf5e95f0fe5ea6d507f8ffa18c4b608653411cd4f045d12faa470988aff02b9",
+            "media_type": "text/plain",
+        }
+    ],
+}
+
+
+def _copy_fixture_store(tmp_path: Path) -> Path:
+    source = tmp_path / "source"
+    for path in sorted(FIXTURE_STORE.rglob("*")):
+        if path.is_file():
+            target = source / path.relative_to(FIXTURE_STORE)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(path.read_bytes())
+    return source
+
+
+def test_stage_refuses_a_run_folder_that_results_3_accepted(tmp_path):
+    """A results 3.x run folder (no titles, artifact ids, evaluator artifacts) is refused."""
+    from livingproof_results import RunVerificationError
+
+    source = _copy_fixture_store(tmp_path)
+    run_json = source / "runs" / FIXTURE_RUN_ID / "run.json"
+    run_json.write_text(json.dumps(_RESULTS_3_MANIFEST, indent=2), encoding="utf-8")
+    before = snapshot(source)
+
+    stage_dir = tmp_path / "stage"
+    with pytest.raises(RunVerificationError) as excinfo:
+        adapter.stage_results(source, stage_dir)
+    assert any("artifacts/0" in problem for problem in excinfo.value.problems)
+    assert any("evaluators/0" in problem for problem in excinfo.value.problems)
+    assert snapshot(stage_dir) == {}
+    assert snapshot(source) == before
+
+
+def _drop(section: str, key: str):
+    def edit(manifest: dict) -> None:
+        del manifest[section][0][key]
+
+    return edit
+
+
+def _add(section: str, key: str, value):
+    def edit(manifest: dict) -> None:
+        manifest[section][0][key] = value
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    ("edit", "location"),
+    [
+        (_drop("artifacts", "title"), "artifacts/0"),
+        (_drop("artifacts", "description"), "artifacts/0"),
+        (_drop("artifacts", "size_bytes"), "artifacts/0"),
+        (_drop("artifacts", "producer"), "artifacts/0"),
+        (_add("artifacts", "id", "media/sample.txt"), "artifacts/0"),
+        (_drop("evaluators", "title"), "evaluators/0"),
+        (_add("evaluators", "artifacts", ["media/sample.txt"]), "evaluators/0"),
+    ],
+    ids=[
+        "artifact-no-title",
+        "artifact-no-description",
+        "artifact-no-size",
+        "artifact-no-producer",
+        "artifact-id",
+        "evaluator-no-title",
+        "evaluator-artifacts",
+    ],
+)
+def test_stage_refuses_a_run_folder_missing_one_self_describing_field(tmp_path, edit, location):
+    from livingproof_results import RunVerificationError
+
+    source = _copy_fixture_store(tmp_path)
+    run_json = source / "runs" / FIXTURE_RUN_ID / "run.json"
+    manifest = json.loads(run_json.read_text(encoding="utf-8"))
+    edit(manifest)
+    run_json.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    stage_dir = tmp_path / "stage"
+    with pytest.raises(RunVerificationError) as excinfo:
+        adapter.stage_results(source, stage_dir)
+    assert [problem for problem in excinfo.value.problems if location in problem]
+    assert snapshot(stage_dir) == {}

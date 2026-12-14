@@ -14,20 +14,21 @@
   "evaluators": [
     {
       "id": "fixture-evaluator",
+      "title": "Fixture evaluator",
       "version": "1.0.0",
-      "verdict": "PASS",
-      "artifacts": [
-        "media/sample.txt"
-      ]
+      "verdict": "PASS"
     }
   ],
   "artifacts": [
     {
-      "id": "media/sample.txt",
-      "role": "file",
       "path": "media/sample.txt",
       "sha256": "ccf5e95f0fe5ea6d507f8ffa18c4b608653411cd4f045d12faa470988aff02b9",
-      "media_type": "text/plain"
+      "media_type": "text/plain",
+      "size_bytes": 22,
+      "title": "Sample text",
+      "description": "Plain-text sample evidence for the store adapter round trip.",
+      "role": "file",
+      "producer": "verifier"
     }
   ]
 }
