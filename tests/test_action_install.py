@@ -163,3 +163,38 @@ def test_readme_says_package_source_is_deprecated():
     assert "package-source" in text
     assert "deprecated" in text
     assert "later release" in text
+
+
+def test_artifact_name_defaults_to_the_run_uuid_name_not_workflow_ids():
+    text = _action_text()
+    block = _input_block(text, "artifact-name")
+    assert re.search(r"(?m)^    default: ''$", block)
+    assert "r1" in block
+    assert "github.run_id" not in text.split("runs:", 1)[0]
+    assert "github.run_attempt" not in text
+
+
+def test_upload_uses_the_resolved_name_and_never_overwrites():
+    text = _action_text()
+    upload = text.split("id: upload", 1)[1]
+    assert "name: " + "$" + "{{ steps.stage.outputs.artifact-name }}" in upload
+    assert re.search(r"(?m)^        overwrite: false$", upload)
+    assert "value: " + "$" + "{{ steps.stage.outputs.artifact-name }}" in text
+
+
+def test_stage_receives_the_name_override_and_the_step_output_file(tmp_path):
+    result = _run_stage(
+        tmp_path, package_source="", caller_env={"INPUT_ARTIFACT_NAME": "livingproof-results-5-1"}
+    )
+    assert result.returncode == 0, result.stderr
+    log = result.command_log  # type: ignore[attr-defined]
+    assert "--artifact-name livingproof-results-5-1" in log
+    assert f"--github-output {tmp_path / 'github-output'}" in log
+
+
+def test_stage_without_a_name_override_asks_the_package_to_name_the_archive(tmp_path):
+    result = _run_stage(tmp_path, package_source="")
+    assert result.returncode == 0, result.stderr
+    log = result.command_log  # type: ignore[attr-defined]
+    assert "--artifact-name" not in log
+    assert "--github-output" in log

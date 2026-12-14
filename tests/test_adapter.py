@@ -710,3 +710,155 @@ def test_a_bad_run_later_in_the_archive_stops_the_earlier_runs_being_saved(tmp_p
     with pytest.raises(ValueError, match="sha256 mismatch"):
         adapter.materialize_results_zip(_zip(entries), out)
     assert not out.exists()
+
+
+# --- Initial Results archive name: livingproof-results-<run uuid>-r1 (issue #36) ---
+
+FIXTURE_ARCHIVE_NAME = f"livingproof-results-{FIXTURE_RUN_ID}-r1"
+
+
+def test_initial_artifact_name_is_the_staged_run_uuid_and_r1(tmp_path, monkeypatch):
+    # A workflow or job identifier in the environment must never reach the name.
+    monkeypatch.setenv("GITHUB_RUN_ID", "9999")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
+    staged = adapter.stage_results(FIXTURE_STORE, tmp_path / "stage")
+    name = adapter.initial_artifact_name(staged)
+    assert name == FIXTURE_ARCHIVE_NAME
+    assert "9999" not in name
+    # Names are simple: no trial or case name (the fixture's trial is "hallway-walk").
+    assert "hallway" not in name
+
+
+def test_initial_artifact_name_needs_exactly_one_staged_run(tmp_path):
+    with pytest.raises(FileNotFoundError, match="No staged run"):
+        adapter.initial_artifact_name(tmp_path / "empty")
+
+    from livingproof_results import save_run
+
+    stage = tmp_path / "stage"
+    for run_id, label in ((ID_A, "a"), (ID_B, "b")):
+        make_run(tmp_path / label, label.encode(), run_id=run_id)
+        save_run(stage, tmp_path / label)
+    with pytest.raises(ValueError, match="2 runs.*--run-id.*--artifact-name"):
+        adapter.initial_artifact_name(stage)
+
+
+def test_initial_artifact_name_reads_the_validated_run_json(tmp_path):
+    staged = adapter.stage_results(FIXTURE_STORE, tmp_path / "stage")
+    run_json = staged / "runs" / FIXTURE_RUN_ID / "run.json"
+    run_json.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        adapter.initial_artifact_name(staged)
+
+
+def test_stage_for_upload_names_the_archive_unless_the_caller_overrides_it(tmp_path):
+    staged, name = adapter.stage_for_upload(FIXTURE_STORE, tmp_path / "default")
+    assert (staged, name) == (tmp_path / "default", FIXTURE_ARCHIVE_NAME)
+
+    _, blank = adapter.stage_for_upload(FIXTURE_STORE, tmp_path / "blank", artifact_name="  ")
+    assert blank == FIXTURE_ARCHIVE_NAME
+
+    _, override = adapter.stage_for_upload(
+        FIXTURE_STORE, tmp_path / "override", artifact_name="livingproof-results-77-1"
+    )
+    assert override == "livingproof-results-77-1"
+
+
+def test_stage_for_upload_refuses_an_unnameable_batch_before_staging_anything(tmp_path):
+    from livingproof_results import save_run
+
+    source = tmp_path / "source"
+    for run_id, label in ((ID_A, "a"), (ID_B, "b")):
+        make_run(tmp_path / label, label.encode(), run_id=run_id)
+        save_run(source, tmp_path / label)
+
+    stage = tmp_path / "stage"
+    with pytest.raises(ValueError, match="more than one run.*--run-id.*--artifact-name"):
+        adapter.stage_for_upload(source, stage)
+    assert not stage.exists()
+
+    # One run selected, or a caller-supplied name, still stages.
+    _, single = adapter.stage_for_upload(source, tmp_path / "one", run_id=ID_B)
+    assert single == f"livingproof-results-{ID_B}-r1"
+    _, named = adapter.stage_for_upload(source, tmp_path / "many", artifact_name="my-batch")
+    assert named == "my-batch"
+    assert {p.name for p in (tmp_path / "many" / "runs").iterdir()} == {ID_A, ID_B}
+
+
+def _name_fixture_fetch(artifacts_by_run):
+    def fetch(url, _token):
+        if "/actions/workflows?" in url:
+            return {
+                "workflows": [{"id": 101, "name": "Verify", "path": ".github/workflows/verify.yml"}]
+            }
+        if "/actions/workflows/101/runs?" in url:
+            return {"workflow_runs": [{"id": run_id} for run_id in artifacts_by_run]}
+        for run_id, artifacts in artifacts_by_run.items():
+            if f"/actions/runs/{run_id}/artifacts?" in url:
+                return {"artifacts": artifacts}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    return fetch
+
+
+def test_listing_handles_new_run_uuid_names_and_pre_existing_names_together(
+    tmp_path, fixture_archive
+):
+    other = "0193a8f0-0000-7000-8000-0000000000aa"
+    fetch = _name_fixture_fetch(
+        {
+            3: [
+                {"id": 30, "name": FIXTURE_ARCHIVE_NAME},
+                {"id": 31, "name": f"livingproof-results-{FIXTURE_RUN_ID}-r2"},
+                {"id": 32, "name": f"livingproof-results-{other}-r1"},
+                {"id": 33, "name": "livingproof-results-4242-1"},
+            ],
+            2: [{"id": 20, "name": "livingproof-results-4141-1"}],
+            1: [{"id": 10, "name": "junit-report-abc"}],
+        }
+    )
+
+    def names(prefix):
+        page = adapter.list_workflow_artifacts_page(
+            "o", "r", "verify.yml", "tok", name_prefix=prefix, json_fetcher=fetch
+        )
+        return [item["name"] for item in page.items]
+
+    # The broad prefix still finds legacy names and every new name.
+    assert names("livingproof-results-") == [
+        FIXTURE_ARCHIVE_NAME,
+        f"livingproof-results-{FIXTURE_RUN_ID}-r2",
+        f"livingproof-results-{other}-r1",
+        "livingproof-results-4242-1",
+        "livingproof-results-4141-1",
+    ]
+    # The run-specific prefix finds only that run's archives.
+    assert names(f"livingproof-results-{FIXTURE_RUN_ID}-r") == [
+        FIXTURE_ARCHIVE_NAME,
+        f"livingproof-results-{FIXTURE_RUN_ID}-r2",
+    ]
+    # An exact name finds exactly the initial snapshot.
+    assert names(FIXTURE_ARCHIVE_NAME) == [FIXTURE_ARCHIVE_NAME]
+
+    # Direct loads by artifact ID do not depend on the name, new or old.
+    for artifact_id in ("30", "33"):
+        out = tmp_path / f"direct-{artifact_id}"
+        loaded = adapter.load_artifact(
+            f"o/r#{artifact_id}", out, "tok", fetcher=lambda *_args: fixture_archive
+        )
+        assert loaded["runs"] == [FIXTURE_RUN_ID]
+        assert snapshot(out) == snapshot(FIXTURE_STORE)
+
+    # A prefix load picks the run's archive and materializes the unchanged folder.
+    out = tmp_path / "by-prefix"
+    loaded = adapter.load_workflow_artifact(
+        "o",
+        "r",
+        "verify.yml",
+        out,
+        "tok",
+        name_prefix=f"livingproof-results-{FIXTURE_RUN_ID}-r1",
+        json_fetcher=fetch,
+        zip_fetcher=lambda _o, _r, artifact_id, _t: fixture_archive if artifact_id == "30" else b"",
+    )
+    assert loaded["runs"] == [FIXTURE_RUN_ID]

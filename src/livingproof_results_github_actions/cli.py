@@ -106,22 +106,54 @@ def list_command(
     help="Staging directory path to prepare for artifact upload.",
 )
 @click.option("--run-id", default=None, help="Stage only a single RUN_ID.")
+@click.option(
+    "--artifact-name",
+    default=None,
+    help=(
+        "Upload the stage under this artifact name. By default the name is "
+        "livingproof-results-<run uuid>-r1, from the staged run's run.json."
+    ),
+)
+@click.option(
+    "--github-output",
+    "github_output",
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=None,
+    help="Append artifact-name=<name> to this GitHub Actions step output file.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output result as JSON.")
 def stage_command(
     source_dir: Path,
     stage_dir: Path,
     run_id: str | None,
+    artifact_name: str | None,
+    github_output: Path | None,
     as_json: bool,
 ) -> None:
-    """Stage canonical results into OUTPUT for GitHub Actions artifact upload."""
+    """Stage canonical results into OUTPUT for GitHub Actions artifact upload.
+
+    Example: results-github-actions stage --source results --output stage --run-id RUN_ID
+    """
     try:
-        staged = adapter.stage_results(source_dir, stage_dir, run_id=run_id)
+        staged, name = adapter.stage_for_upload(
+            source_dir, stage_dir, run_id=run_id, artifact_name=artifact_name
+        )
+        if github_output is not None:
+            with github_output.open("a", encoding="utf-8") as handle:
+                handle.write(f"artifact-name={name}\n")
     except (FileNotFoundError, ValueError, TypeError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
 
     if as_json:
         click.echo(
-            json.dumps({"stage": str(staged), "index": str(staged / "index.json")}, indent=2)
+            json.dumps(
+                {
+                    "stage": str(staged),
+                    "index": str(staged / "index.json"),
+                    "artifact_name": name,
+                },
+                indent=2,
+            )
         )
     else:
         click.echo(str(staged))
