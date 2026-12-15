@@ -179,12 +179,20 @@ def stage_command(
     required=True,
     help="Target directory for the materialized canonical results folder.",
 )
+@click.option(
+    "--limit",
+    type=click.IntRange(min=1),
+    default=1,
+    show_default=True,
+    help="Maximum number of recent workflow artifacts to load when --workflow is set.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output index path and run metadata as JSON.")
 def load_command(
     target: str,
     workflow: str | None,
     prefix: str | None,
     output_dir: Path,
+    limit: int,
     as_json: bool,
 ) -> None:
     """Download TARGET (owner/repo#artifact_id, or owner/repo with --workflow) into OUTPUT."""
@@ -199,6 +207,7 @@ def load_command(
                 output_dir,
                 token,
                 name_prefix=prefix,
+                limit=limit,
             )
         else:
             result = adapter.load_artifact(target, output_dir, token)

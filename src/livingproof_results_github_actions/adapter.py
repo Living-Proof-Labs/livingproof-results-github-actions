@@ -3,6 +3,7 @@
 
 import json
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -568,17 +569,20 @@ def load_workflow_artifact(
     token: str,
     *,
     name_prefix: str | None = None,
+    limit: int = 1,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
     zip_fetcher: Callable[[str, str, str, str], bytes] | None = None,
 ) -> dict[str, Any]:
-    """Load the latest matching artifact from historical runs of ``workflow``."""
+    """Load up to ``limit`` matching artifacts from historical runs of ``workflow``."""
+    if limit < 1:
+        raise ValueError("limit must be at least 1.")
     page = list_workflow_artifacts_page(
         owner,
         repo,
         workflow,
         token,
         name_prefix=name_prefix,
-        limit=1,
+        limit=limit,
         offset=0,
         json_fetcher=json_fetcher,
     )
@@ -586,4 +590,25 @@ def load_workflow_artifact(
         raise FileNotFoundError(
             f"No active artifacts found for workflow {workflow!r} in {owner}/{repo}."
         )
-    return load_artifact(page.items[0]["run_ref"], output_dir, token, fetcher=zip_fetcher)
+    fetcher = zip_fetcher or download_artifact_zip
+    stored_runs: list[str] = []
+    seen_runs: set[str] = set()
+    with tempfile.TemporaryDirectory(prefix="livingproof-stage-") as stage_root:
+        stage_dir = Path(stage_root) / "results"
+        for item in page.items:
+            _, _, artifact_id = parse_run_ref(item["run_ref"])
+            archive_bytes = fetcher(owner, repo, artifact_id, token)
+            for folder in materialize_results_zip(archive_bytes, stage_dir):
+                if folder.name not in seen_runs:
+                    seen_runs.add(folder.name)
+                    stored_runs.append(folder.name)
+        rebuild_index(stage_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(stage_dir, output_dir, dirs_exist_ok=True)
+    return {
+        "index": str(rebuild_index(output_dir)),
+        "runs": stored_runs,
+        "manifests": {
+            run_id: str(output_dir / "runs" / run_id / "run.json") for run_id in stored_runs
+        },
+    }
