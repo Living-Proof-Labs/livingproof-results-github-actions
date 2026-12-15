@@ -11,17 +11,21 @@ inputs:
     required: false
     default: ''
   artifact-name:
-    description: Name of the uploaded GitHub Actions artifact.
+    description: >-
+      Optional name of the uploaded GitHub Actions artifact. Leave it empty to name the
+      archive livingproof-results-<run uuid>-r1, with the UUID taken from the staged run.json.
+      A name you set is used as given. A source that holds more than one run needs run-id
+      or this input.
     required: false
-    default: livingproof-results-${{ github.run_id }}-${{ github.run_attempt }}
+    default: ''
   retention-days:
     description: Number of days to retain the uploaded results artifact.
     required: false
     default: '30'
   stage-dir:
-    description: Local staging directory path before artifact upload.
+    description: Local staging path. Leave empty for a fresh directory for each invocation.
     required: false
-    default: ${{ runner.temp }}/livingproof-results-stage
+    default: ''
   package-source:
     description: >-
       Optional package specifier or local path passed to uvx --from.
@@ -36,7 +40,7 @@ outputs:
     value: ${{ steps.stage.outputs.stage-dir }}
   artifact-name:
     description: Name of the uploaded GitHub Actions artifact.
-    value: ${{ inputs.artifact-name }}
+    value: ${{ steps.stage.outputs.artifact-name }}
   artifact-id:
     description: GitHub Actions artifact ID for the uploaded results.
     value: ${{ steps.upload.outputs.artifact-id }}
@@ -65,27 +69,40 @@ runs:
         INPUT_SOURCE: ${{ inputs.source }}
         INPUT_STAGE_DIR: ${{ inputs.stage-dir }}
         INPUT_RUN_ID: ${{ inputs.run-id }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
         INPUT_PACKAGE_SOURCE: ${{ inputs.package-source }}
       run: |
-        args=(--source "$INPUT_SOURCE" --output "$INPUT_STAGE_DIR")
+        stage_dir="$INPUT_STAGE_DIR"
+        if [ -z "$stage_dir" ]; then
+          stage_dir="$(mktemp -d "$RUNNER_TEMP/livingproof-results-stage.XXXXXXXX")"
+        fi
+        args=(--source "$INPUT_SOURCE" --output "$stage_dir")
         if [ -n "$INPUT_RUN_ID" ]; then
           args+=(--run-id "$INPUT_RUN_ID")
         fi
         if [ -n "$INPUT_PACKAGE_SOURCE" ]; then
           echo "::warning::package-source is deprecated and will be removed in a later release."
+          # A caller can pin an older stage CLI that does not implement naming options.
           uvx --from "$INPUT_PACKAGE_SOURCE" livingproof-results-github-actions stage "${args[@]}"
+          name="${INPUT_ARTIFACT_NAME:-livingproof-results-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}}"
+          printf 'artifact-name=%s\n' "$name" >> "$GITHUB_OUTPUT"
         else
+          if [ -n "$INPUT_ARTIFACT_NAME" ]; then
+            args+=(--artifact-name "$INPUT_ARTIFACT_NAME")
+          fi
+          args+=(--github-output "$GITHUB_OUTPUT")
           UV_PROJECT_ENVIRONMENT="${RUNNER_TEMP}/livingproof-results-github-actions-venv" \
             uv run --frozen --no-dev --project "$GITHUB_ACTION_PATH" -- \
             livingproof-results-github-actions stage "${args[@]}"
         fi
-        echo "stage-dir=$INPUT_STAGE_DIR" >> "$GITHUB_OUTPUT"
+        printf 'stage-dir=%s\n' "$stage_dir" >> "$GITHUB_OUTPUT"
 
     - name: Upload results artifact
       id: upload
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: ${{ inputs.artifact-name }}
+        name: ${{ steps.stage.outputs.artifact-name }}
         path: ${{ steps.stage.outputs.stage-dir }}
         retention-days: ${{ inputs.retention-days }}
         if-no-files-found: error
+        overwrite: false

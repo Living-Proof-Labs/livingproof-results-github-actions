@@ -248,3 +248,75 @@ def test_stage_refuses_run_folders_that_results_2_accepted(tmp_path, edit, value
     assert message in res.output
     assert not stage_dir.exists()
     assert snapshot(source) == before
+
+
+def test_stage_names_the_archive_after_the_run_uuid_and_writes_the_step_output(tmp_path):
+    github_output = tmp_path / "github-output"
+    github_output.write_text("stage-dir=earlier\n", encoding="utf-8")
+    res = CliRunner().invoke(
+        results_github_actions,
+        [
+            "stage",
+            "--source",
+            str(FIXTURE_STORE),
+            "--output",
+            str(tmp_path / "stage"),
+            "--github-output",
+            str(github_output),
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    expected = f"livingproof-results-{FIXTURE_RUN_ID}-r1"
+    assert json.loads(res.output)["artifact_name"] == expected
+    assert (
+        github_output.read_text(encoding="utf-8")
+        == f"stage-dir=earlier\nartifact-name={expected}\n"
+    )
+
+
+def test_stage_keeps_a_caller_supplied_artifact_name(tmp_path):
+    github_output = tmp_path / "github-output"
+    res = CliRunner().invoke(
+        results_github_actions,
+        [
+            "stage",
+            "--source",
+            str(FIXTURE_STORE),
+            "--output",
+            str(tmp_path / "stage"),
+            "--artifact-name",
+            "livingproof-results-123-1",
+            "--github-output",
+            str(github_output),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert github_output.read_text(encoding="utf-8") == "artifact-name=livingproof-results-123-1\n"
+
+
+def test_stage_without_an_override_refuses_a_source_with_several_runs(tmp_path):
+    source = tmp_path / "source"
+    for label, run_id in (("a", "0193a8f0-0000-7000-8000-00000000000a"), ("b", FIXTURE_RUN_ID)):
+        make_run(tmp_path / label, label.encode(), run_id=run_id)
+        save_run(source, tmp_path / label)
+    github_output = tmp_path / "github-output"
+    stage_dir = tmp_path / "stage"
+    res = CliRunner().invoke(
+        results_github_actions,
+        [
+            "stage",
+            "--source",
+            str(source),
+            "--output",
+            str(stage_dir),
+            "--github-output",
+            str(github_output),
+        ],
+    )
+    assert res.exit_code == 1
+    assert "Traceback" not in res.output
+    assert "--run-id" in res.output
+    assert "--artifact-name" in res.output
+    assert not stage_dir.exists()
+    assert not github_output.exists()

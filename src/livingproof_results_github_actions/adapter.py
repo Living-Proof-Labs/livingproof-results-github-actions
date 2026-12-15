@@ -7,6 +7,7 @@ import stat
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 from collections.abc import Callable
 from io import BytesIO
@@ -27,6 +28,12 @@ from livingproof_results import (
     save_run,
     verify_run,
 )
+
+# Whole-run Results archives are named livingproof-results-<run uuid>-r<revision>.
+# The uploader never allocates revisions: every archive this adapter publishes is the
+# run's initial accepted snapshot, r1. The name is a discovery hint, not the source of truth.
+ARTIFACT_NAME_PREFIX = "livingproof-results-"
+INITIAL_REVISION = 1
 
 REPO_PATTERN = re.compile(r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)")
 REF_PATTERN = re.compile(
@@ -425,6 +432,71 @@ def stage_results(
         ]
         _save_all_or_none(stage_dir, folders)
     return stage_dir
+
+
+def initial_artifact_name(stage_dir: Path) -> str:
+    """Return ``livingproof-results-<run uuid>-r1`` for the one run staged in ``stage_dir``.
+
+    The UUID comes from the staged run's validated ``run.json`` (never a workflow or job
+    ID, clock, or attempt). A stage that holds no run, or more than one, has no single
+    run to name, so it is refused; pass an explicit artifact name for those.
+    """
+    run_ids = _stored_run_ids(stage_dir)
+    if not run_ids:
+        raise FileNotFoundError(f"No staged run found in {stage_dir / 'runs'}.")
+    if len(run_ids) > 1:
+        raise ValueError(
+            f"The stage holds {len(run_ids)} runs, so it has no single run UUID to name the "
+            "artifact. Stage one run with --run-id, or pass --artifact-name."
+        )
+    return _initial_name_for_run(stage_dir, run_ids[0])
+
+
+def _initial_name_for_run(store_dir: Path, run_id: str) -> str:
+    run = verify_run(store_dir / "runs" / run_id)
+    if run.id != run_id:
+        raise ValueError(f"Run folder {run_id!r} holds run {run.id!r} in run.json.")
+    if run.manifest.get("revision", 1) != INITIAL_REVISION:
+        raise ValueError("Pass an explicit artifact name when staging a later revision.")
+    try:
+        run_uuid = str(uuid.UUID(run.id))
+    except ValueError:
+        raise ValueError(f"Run id {run.id!r} is not a UUID.") from None
+    return f"{ARTIFACT_NAME_PREFIX}{run_uuid}-r{INITIAL_REVISION}"
+
+
+def stage_for_upload(
+    source_dir: Path,
+    stage_dir: Path,
+    *,
+    run_id: str | None = None,
+    artifact_name: str | None = None,
+) -> tuple[Path, str]:
+    """Stage runs for upload and return the stage folder and the artifact name to upload it as.
+
+    A non-blank ``artifact_name`` is a caller override and is used as given. Otherwise the
+    name is ``livingproof-results-<run uuid>-r1`` from the staged run's validated
+    ``run.json``. Without an override, a source that selects more than one run is refused
+    before anything is staged.
+    """
+    override = (artifact_name or "").strip()
+    if not override and run_id is None and len(_stored_run_ids(source_dir)) > 1:
+        raise ValueError(
+            "The source holds more than one run, so there is no single run UUID to name the "
+            "artifact. Stage one run with --run-id, or pass --artifact-name."
+        )
+    if not override:
+        available = _stored_run_ids(source_dir)
+        if run_id is not None and run_id not in available:
+            raise FileNotFoundError(f"Run {run_id!r} is not present in the source Results store.")
+        selected = [run_id] if run_id is not None else available
+        if selected:
+            # Check the UUID, initial revision and stage isolation before copying.
+            _initial_name_for_run(source_dir, selected[0])
+            if set(_stored_run_ids(stage_dir)) - set(selected):
+                raise ValueError("Choose a fresh stage directory for a default-named archive.")
+    staged = stage_results(source_dir, stage_dir, run_id=run_id)
+    return staged, override or initial_artifact_name(staged)
 
 
 def _safe_archive_parts(name: str, info: zipfile.ZipInfo) -> tuple[str, ...]:

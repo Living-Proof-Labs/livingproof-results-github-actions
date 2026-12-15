@@ -16,6 +16,8 @@ jobs:
     outputs:
       artifact-id: ${{ steps.fixture_action.outputs.artifact-id }}
       artifact-name: ${{ steps.fixture_action.outputs.artifact-name }}
+      legacy-artifact-name: ${{ steps.legacy_name_action.outputs.artifact-name }}
+      legacy-artifact-id: ${{ steps.legacy_name_action.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/living-proof-labs/livingproof:17.0.3-development@sha256:90c557decf39e36040e39736e74c54c3ad461b06e5e67617737935ca39933fa5
@@ -34,12 +36,21 @@ jobs:
         run: |
           task setup
           task verify
+      # A caller override keeps an old-style name: the finder must still list it beside the new one.
+      - name: Exercise composite action with a caller-supplied legacy-style name
+        id: legacy_name_action
+        uses: ./
+        with:
+          source: fixtures/local
+          artifact-name: livingproof-results-${{ github.run_id }}-${{ github.run_attempt }}
+          stage-dir: ${{ runner.temp }}/legacy-name-stage
+          retention-days: '1'
+      # No artifact-name: the archive is named livingproof-results-<run uuid>-r1 from run.json.
       - name: Exercise composite action with test fixtures
         id: fixture_action
         uses: ./
         with:
           source: fixtures/local
-          artifact-name: fixture-results-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: '1'
       - name: Publish test results
         id: report
@@ -100,13 +111,26 @@ jobs:
           WORKFLOW_FILE="${WORKFLOW_REF%%@*}"
           WORKFLOW_FILE="${WORKFLOW_FILE##*/}"
           : "${WORKFLOW_FILE:?WORKFLOW_FILE is empty}"
-          uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix "${{ needs.verify.outputs.artifact-name }}" --json
+          test "${{ needs.verify.outputs.artifact-name }}" = "livingproof-results-0193a8f0-0000-7000-8000-000000000001-r1"
+          # The broad prefix lists both the new run-UUID name and the legacy-style name.
+          BROAD="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix livingproof-results- --json)"
+          printf '%s' "$BROAD" | grep -F "${{ needs.verify.outputs.artifact-name }}"
+          printf '%s' "$BROAD" | grep -F "${{ needs.verify.outputs.legacy-artifact-name }}"
           INDEX_PATH="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix "${{ needs.verify.outputs.artifact-name }}" --output "${{ runner.temp }}/loaded-fixture-results")"
           test "$INDEX_PATH" = "${{ runner.temp }}/loaded-fixture-results/index.json"
           test -f "$INDEX_PATH"
           test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/run.json"
           test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/media/sample.txt"
           uv run --locked --no-sync --no-python-downloads livingproof-results verify "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001"
+      - name: Load the new-name and legacy-style artifacts directly by artifact ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for ARTIFACT_ID in "${{ needs.verify.outputs.artifact-id }}" "${{ needs.verify.outputs.legacy-artifact-id }}"; do
+            DIRECT="${{ runner.temp }}/direct-$ARTIFACT_ID"
+            uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}#$ARTIFACT_ID" --output "$DIRECT"
+            uv run --locked --no-sync --no-python-downloads livingproof-results verify "$DIRECT/runs/0193a8f0-0000-7000-8000-000000000001"
+          done
   release-candidate:
     if: github.event_name == 'pull_request' && github.base_ref == 'main'
     permissions:
