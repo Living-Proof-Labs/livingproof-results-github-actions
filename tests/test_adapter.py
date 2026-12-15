@@ -982,3 +982,128 @@ def test_later_revision_requires_an_explicit_name_before_staging(tmp_path):
     assert not stage_dir.exists()
     explicit = f"livingproof-results-{FIXTURE_RUN_ID}-r2"
     assert adapter.stage_for_upload(source, stage_dir, artifact_name=explicit)[1] == explicit
+
+
+def test_load_workflow_artifact_limit_two_distinct_runs(tmp_path, fixture_archive):
+    second_run_id = "0194f0f0-0000-7000-8000-000000000002"
+    second_source = _copy_fixture_store(tmp_path / "second")
+    old_dir = second_source / "runs" / FIXTURE_RUN_ID
+    new_dir = second_source / "runs" / second_run_id
+    old_dir.rename(new_dir)
+    manifest = json.loads((new_dir / "run.json").read_text(encoding="utf-8"))
+    manifest["id"] = second_run_id
+    (new_dir / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for path in (second_source / "runs").rglob("*"):
+            if path.is_file():
+                zf.write(path, path.relative_to(second_source).as_posix())
+    second_archive = buf.getvalue()
+
+    def fake_json_fetcher(url: str, token: str) -> dict:
+        if "/actions/workflows/7/runs" in url:
+            return {
+                "workflow_runs": [
+                    {"id": 10, "head_branch": "main", "head_sha": "abc"},
+                    {"id": 9, "head_branch": "main", "head_sha": "def"},
+                ]
+            }
+        if "/actions/workflows" in url:
+            return {
+                "workflows": [{"id": 7, "name": "Verify", "path": ".github/workflows/verify.yml"}]
+            }
+        if "/actions/runs/10/artifacts" in url:
+            return {
+                "artifacts": [
+                    {
+                        "id": 101,
+                        "name": f"livingproof-results-{FIXTURE_RUN_ID}-r1",
+                        "expired": False,
+                        "created_at": "2026-01-02T00:00:00Z",
+                    }
+                ]
+            }
+        return {
+            "artifacts": [
+                {
+                    "id": 102,
+                    "name": "livingproof-results-0194f0f0-0000-7000-8000-000000000002-r1",
+                    "expired": False,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ]
+        }
+
+    archives = {"101": fixture_archive, "102": second_archive}
+    out = tmp_path / "out"
+    loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "livingproof-results-github-actions",
+        "verify.yml",
+        out,
+        "tok",
+        limit=2,
+        json_fetcher=fake_json_fetcher,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert loaded["runs"] == [FIXTURE_RUN_ID, second_run_id]
+    assert (out / "runs" / FIXTURE_RUN_ID / "run.json").is_file()
+    assert (out / "runs" / second_run_id / "run.json").is_file()
+    assert (out / "index.json").is_file()
+
+
+def test_load_workflow_artifact_limit_two_failure_leaves_destination_unchanged(
+    tmp_path, fixture_archive
+):
+    def fake_json_fetcher(url: str, token: str) -> dict:
+        if "/actions/workflows/7/runs" in url:
+            return {
+                "workflow_runs": [
+                    {"id": 10, "head_branch": "main", "head_sha": "abc"},
+                    {"id": 9, "head_branch": "main", "head_sha": "def"},
+                ]
+            }
+        if "/actions/workflows" in url:
+            return {
+                "workflows": [{"id": 7, "name": "Verify", "path": ".github/workflows/verify.yml"}]
+            }
+        if "/actions/runs/10/artifacts" in url:
+            return {
+                "artifacts": [
+                    {
+                        "id": 101,
+                        "name": f"livingproof-results-{FIXTURE_RUN_ID}-r1",
+                        "expired": False,
+                        "created_at": "2026-01-02T00:00:00Z",
+                    }
+                ]
+            }
+        return {
+            "artifacts": [
+                {
+                    "id": 102,
+                    "name": "livingproof-results-0194f0f0-0000-7000-8000-000000000002-r1",
+                    "expired": False,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            ]
+        }
+
+    def failing_zip_fetcher(_o: str, _r: str, aid: str, _t: str) -> bytes:
+        if aid == "101":
+            return fixture_archive
+        raise RuntimeError("second artifact unavailable")
+
+    out = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="second artifact unavailable"):
+        adapter.load_workflow_artifact(
+            "Living-Proof-Labs",
+            "livingproof-results-github-actions",
+            "verify.yml",
+            out,
+            "tok",
+            limit=2,
+            json_fetcher=fake_json_fetcher,
+            zip_fetcher=failing_zip_fetcher,
+        )
+    assert not out.exists()

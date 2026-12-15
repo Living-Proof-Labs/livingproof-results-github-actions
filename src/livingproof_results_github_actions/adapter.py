@@ -3,6 +3,7 @@
 
 import json
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -591,16 +592,23 @@ def load_workflow_artifact(
         )
     fetcher = zip_fetcher or download_artifact_zip
     stored_runs: list[str] = []
-    manifests: dict[str, str] = {}
-    for item in page.items:
-        _, _, artifact_id = parse_run_ref(item["run_ref"])
-        archive_bytes = fetcher(owner, repo, artifact_id, token)
-        for folder in materialize_results_zip(archive_bytes, output_dir):
-            if folder.name not in manifests:
-                stored_runs.append(folder.name)
-            manifests[folder.name] = str(folder / "run.json")
+    seen_runs: set[str] = set()
+    with tempfile.TemporaryDirectory(prefix="livingproof-stage-") as stage_root:
+        stage_dir = Path(stage_root) / "results"
+        for item in page.items:
+            _, _, artifact_id = parse_run_ref(item["run_ref"])
+            archive_bytes = fetcher(owner, repo, artifact_id, token)
+            for folder in materialize_results_zip(archive_bytes, stage_dir):
+                if folder.name not in seen_runs:
+                    seen_runs.add(folder.name)
+                    stored_runs.append(folder.name)
+        rebuild_index(stage_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(stage_dir, output_dir, dirs_exist_ok=True)
     return {
         "index": str(rebuild_index(output_dir)),
         "runs": stored_runs,
-        "manifests": manifests,
+        "manifests": {
+            run_id: str(output_dir / "runs" / run_id / "run.json") for run_id in stored_runs
+        },
     }
