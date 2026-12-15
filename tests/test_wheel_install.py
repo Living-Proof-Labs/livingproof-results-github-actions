@@ -117,11 +117,13 @@ def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_pat
         assert match, f"expected a plain '>=' floor, got {requirement!r}"
         floors[match.group(1)] = match.group(2)
     assert "livingproof-results" in floors
-    # 2.5.3 is the first release whose schema accepts both robot forms.
-    # 2.5.0 through 2.5.2 reject the legacy string. A higher floor still passes.
-    provenance_robot = Version("2.5.3")
+    # 4.0.0 is the first release that accepts self-describing run folders (artifact
+    # title, description, size_bytes and producer; evaluator title), which the fixture
+    # and every current verifier run use. 3.x and earlier refuse them, so stage below
+    # fails at a lower floor. 2.5.3 added both robot forms, which 4.0.0 keeps.
+    self_describing = Version("4.0.0")
     declared_floor = Version(floors["livingproof-results"])
-    assert declared_floor >= provenance_robot
+    assert declared_floor >= self_describing
 
     lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
     project_entry = next(
@@ -137,7 +139,7 @@ def test_stage_and_load_work_with_the_lowest_allowed_livingproof_results(tmp_pat
     locked_floor_match = re.fullmatch(r">=([0-9][0-9.]*)", locked_spec)
     assert locked_floor_match, f"expected a plain '>=' floor, got {locked_spec!r}"
     locked_floor = Version(locked_floor_match.group(1))
-    assert locked_floor >= provenance_robot
+    assert locked_floor >= self_describing
     resolved = next(
         package["version"]
         for package in lock["package"]

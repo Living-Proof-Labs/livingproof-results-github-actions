@@ -449,9 +449,15 @@ def initial_artifact_name(stage_dir: Path) -> str:
             f"The stage holds {len(run_ids)} runs, so it has no single run UUID to name the "
             "artifact. Stage one run with --run-id, or pass --artifact-name."
         )
-    run = verify_run(stage_dir / "runs" / run_ids[0])
-    if run.id != run_ids[0]:
-        raise ValueError(f"Run folder {run_ids[0]!r} holds run {run.id!r} in run.json.")
+    return _initial_name_for_run(stage_dir, run_ids[0])
+
+
+def _initial_name_for_run(store_dir: Path, run_id: str) -> str:
+    run = verify_run(store_dir / "runs" / run_id)
+    if run.id != run_id:
+        raise ValueError(f"Run folder {run_id!r} holds run {run.id!r} in run.json.")
+    if run.manifest.get("revision", 1) != INITIAL_REVISION:
+        raise ValueError("Pass an explicit artifact name when staging a later revision.")
     try:
         run_uuid = str(uuid.UUID(run.id))
     except ValueError:
@@ -479,6 +485,16 @@ def stage_for_upload(
             "The source holds more than one run, so there is no single run UUID to name the "
             "artifact. Stage one run with --run-id, or pass --artifact-name."
         )
+    if not override:
+        available = _stored_run_ids(source_dir)
+        if run_id is not None and run_id not in available:
+            raise FileNotFoundError(f"Run {run_id!r} is not present in the source Results store.")
+        selected = [run_id] if run_id is not None else available
+        if selected:
+            # Check the UUID, initial revision and stage isolation before copying.
+            _initial_name_for_run(source_dir, selected[0])
+            if set(_stored_run_ids(stage_dir)) - set(selected):
+                raise ValueError("Choose a fresh stage directory for a default-named archive.")
     staged = stage_results(source_dir, stage_dir, run_id=run_id)
     return staged, override or initial_artifact_name(staged)
 
