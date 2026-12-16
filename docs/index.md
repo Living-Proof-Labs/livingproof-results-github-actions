@@ -23,5 +23,6 @@ is on [Contracts](../contracts.md), and the Python module signatures are on
 
 - [Documentation home](https://docs.livingprooflabs.com/)
 - [Repository overview](../README.md)
+- [History preview](history-preview.md)
 - [Contribute](contribute.md)
 - [Help](../help.md)

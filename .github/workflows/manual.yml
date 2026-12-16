@@ -16,5 +16,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/build-manual@66e94a1c7d6c0baef0d7e52b4ec2034412286531 # v2.4.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIVINGPROOF_HOSTED_REPORTS: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && '1' || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         with:
           mode: preview
