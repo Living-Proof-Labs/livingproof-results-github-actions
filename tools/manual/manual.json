@@ -1,0 +1,50 @@
+{
+  "repository": "livingproof-results-github-actions",
+  "title": "GitHub Actions results storage",
+  "kind": "cli",
+  "program": "livingproof-results-github-actions",
+  "contract_sections": [
+    "Contracts",
+    "Usage"
+  ],
+  "static_dirs": [
+    "docs/reports"
+  ],
+  "api_modules": [
+    "src/livingproof_results_github_actions/adapter.py"
+  ],
+  "contract_see_also": [
+    {
+      "title": "Living Proof Results",
+      "url": "https://docs.livingprooflabs.com/livingproof-results/",
+      "scope": "defines the run.json schema, store API, and conformance check."
+    },
+    {
+      "title": "Report Action",
+      "url": "https://docs.livingprooflabs.com/report-action/",
+      "scope": "consumes load to pull saved runs before assembling the static viewer."
+    }
+  ],
+  "related": [
+    {
+      "title": "Living Proof Results",
+      "url": "https://docs.livingprooflabs.com/livingproof-results/",
+      "scope": "Defines the result format and storage interface."
+    },
+    {
+      "title": "Report Action",
+      "url": "https://docs.livingprooflabs.com/report-action/",
+      "scope": "Pulls saved runs and assembles reports in GitHub Actions."
+    },
+    {
+      "title": "Living Proof Reporter",
+      "url": "https://docs.livingprooflabs.com/livingproof-reporter/",
+      "scope": "Displays stored results in a browser."
+    },
+    {
+      "title": "Verify Action",
+      "url": "https://docs.livingprooflabs.com/verify-action/",
+      "scope": "Runs verification in GitHub Actions."
+    }
+  ]
+}

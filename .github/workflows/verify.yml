@@ -2,7 +2,7 @@
 name: Verify
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, closed]
   merge_group:
     types: [checks_requested]
   workflow_call:
@@ -10,6 +10,7 @@ permissions:
   contents: read
 jobs:
   verify:
+    if: github.event.action != 'closed'
     permissions:
       contents: read
       checks: write
@@ -83,7 +84,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
   verify-fixture-load:
     needs: [verify]
-    if: needs.verify.outputs.artifact-id != ''
+    if: github.event.action != 'closed' && needs.verify.outputs.artifact-id != ''
     permissions:
       contents: read
       actions: read
@@ -131,15 +132,21 @@ jobs:
             uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}#$ARTIFACT_ID" --output "$DIRECT"
             uv run --locked --no-sync --no-python-downloads livingproof-results verify "$DIRECT/runs/0193a8f0-0000-7000-8000-000000000001"
           done
+  manual:
+    if: github.event.action != 'closed'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/manual.yml
   release-candidate:
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    if: github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.action != 'closed'
     permissions:
       contents: read
     uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@v1.5.11
   verification-gate:
     name: Repository verification gate
-    if: always()
-    needs: [verify, verify-fixture-load, release-candidate]
+    if: always() && github.event.action != 'closed'
+    needs: [verify, verify-fixture-load, manual, release-candidate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
@@ -147,5 +154,5 @@ jobs:
       - uses: Living-Proof-Labs/release-action/.github/actions/verification-gate@v1.5.11
         with:
           needs: ${{ toJSON(needs) }}
-          required-jobs: verify, verify-fixture-load, release-candidate
+          required-jobs: verify, verify-fixture-load, manual, release-candidate
           allowed-skips: '{"push":["release-candidate"],"workflow_dispatch":["release-candidate"],"merge_group":["release-candidate"]}'

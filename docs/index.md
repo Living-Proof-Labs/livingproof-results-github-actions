@@ -1,10 +1,27 @@
 # GitHub Actions results storage
 
-Stores and retrieves results as GitHub Actions artifacts.
+Stores and retrieves Living Proof verification results as GitHub Actions artifacts.
 
-Start with the [repository overview](../README.md) for current scope and usage.
-This manual is a boilerplate scaffold; detailed guides and generated references
-will be added as the repository matures.
+## Scope
+
+Stage canonical `runs/<id>/` folders into GitHub Actions artifacts, list workflow
+and repository artifacts, and load selected artifacts back into the standard
+Results layout.
+
+## First useful action
+
+List or load saved artifacts with `GH_TOKEN` or `GITHUB_TOKEN` exported:
+
+```sh
+livingproof-results-github-actions list owner/repo --workflow verify.yml --prefix livingproof-results- --json
+livingproof-results-github-actions load owner/repo --workflow verify.yml --prefix livingproof-results- --output results
+```
+
+Every command is documented on [Commands](../commands.md), the adapter contract
+is on [Contracts](../contracts.md), and the Python module signatures are on
+[API](../api.md).
 
 - [Documentation home](https://docs.livingprooflabs.com/)
+- [Repository overview](../README.md)
 - [Contribute](contribute.md)
+- [Help](../help.md)

@@ -29,6 +29,7 @@ tasks:
   manual:build:
     desc: Build the repository manual
     cmds:
+      - uv sync --locked --no-python-downloads
       - .venv-docs/bin/python tools/manual/build.py
   manual:verify:
     desc: Verify the built repository manual

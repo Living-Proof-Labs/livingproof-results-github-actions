@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Repository manual
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, edited]
+  workflow_call:
 permissions:
   contents: read
+  actions: read
 jobs:
   manual:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

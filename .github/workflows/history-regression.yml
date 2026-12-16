@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+name: History regression
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  save-regression-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+      - name: Sync dependencies
+        run: uv sync --locked --no-python-downloads
+      - name: Create a unique-ID regression run folder
+        id: make_run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          uv run --locked --no-sync --no-python-downloads python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from livingproof_results import RunWriter, save_run
+
+          event_name = os.environ["EVENT_NAME"]
+          branch = os.environ["HEAD_REF"] or os.environ["REF_NAME"]
+          sha = os.environ["SHA"]
+          run_url = (
+              f"{os.environ['SERVER_URL']}/{os.environ['REPOSITORY']}"
+              f"/actions/runs/{os.environ['RUN_ID']}"
+          )
+
+          tmp_run = Path(os.environ["RUNNER_TEMP"]) / "regression-run-src"
+          evidence = Path(os.environ["RUNNER_TEMP"]) / "regression-context.json"
+          writer = RunWriter(tmp_run)
+          evidence.write_text(
+              json.dumps(
+                  {
+                      "run_id": writer.id,
+                      "event": event_name,
+                      "branch": branch,
+                      "commit": sha,
+                      "ci_run_url": run_url,
+                  },
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          writer.add_file(
+              evidence,
+              "file",
+              title="Workflow run context",
+              description="GitHub Actions event, branch, and run identifier for history regression.",
+              dest="media/context.json",
+          )
+          writer.add_evaluator(
+              "history-regression",
+              title="History regression fixture",
+              version="1.0.0",
+              verdict="PASS",
+          )
+          writer.finish(
+              trial=f"history-regression-{event_name}",
+              verdict="PASS",
+              provenance={
+                  "commit": sha,
+                  "ci_run_url": run_url,
+                  "robot": {"name": "regression-fixture"},
+              },
+          )
+          store_dir = Path(os.environ["RUNNER_TEMP"]) / "regression-store"
+          save_run(store_dir, tmp_run)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"run-id={writer.id}\n")
+          print(f"Saved regression run {writer.id} (event={event_name}, branch={branch})")
+          PY
+      - name: Stage and upload regression run artifact
+        uses: ./
+        with:
+          source: ${{ runner.temp }}/regression-store
+          run-id: ${{ steps.make_run.outputs.run-id }}
+          retention-days: '30'
