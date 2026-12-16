@@ -175,11 +175,23 @@ def test_verify_fixture_load_opts_into_pull_requests_only_on_pr_events_and_skips
     for _name, line in invocations:
         assert "PR_FLAG" in line
 
-    prefix = _script_before_list_and_load(script)
+    syntax = subprocess.run(
+        ["sh", "-n", "-c", re.sub(r"\$\{\{[^}]+\}\}", "expr", script)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    prefix = re.sub(
+        r"\$\{\{[^}]+\}\}",
+        "livingproof-results-0193a8f0-0000-7000-8000-000000000001-r1",
+        _script_before_list_and_load(script),
+    )
     caller = f"{_WORKFLOW_DIR}/verify.yml@refs/heads/main"
     for event_name, expected in [("pull_request", "--include-pull-requests"), ("push", "")]:
         checked = subprocess.run(
-            ["bash", "-c", prefix + '\nprintf "%s" "${PR_FLAG[*]-}"'],
+            ["sh", "-e", "-c", prefix + '\nprintf "%s" "$PR_FLAG"'],
             check=False,
             capture_output=True,
             text=True,
