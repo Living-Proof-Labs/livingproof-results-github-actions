@@ -20,7 +20,7 @@ jobs:
       vars.RELEASES_ENABLED != 'false' && needs.verify.result == 'success'
     permissions:
       contents: write
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@v1.5.11
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@v1.5.15
     with:
       draft-release: true
   package:
@@ -76,7 +76,7 @@ jobs:
         working-directory: dist
         run: sha256sum --strict -c SHA256SUMS
       - name: Attach assets and publish draft release
-        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@4792a55432cbf5418e4415a69f08711aa129820a # v10.0.26
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@8084b8c67004b020e63d3912f620c45c87e88d69 # v10.0.28
         with:
           asset-policy: strict
           tag: ${{ needs.release.outputs.git-tag }}
@@ -104,7 +104,7 @@ jobs:
       group: queue-pypi-${{ needs.release.outputs.git-tag }}
       cancel-in-progress: false
     steps:
-      - uses: Living-Proof-Labs/pypi-action/.github/actions/dispatch-pypi@946a45b414397b924e951437ca429f0a992a8acf # v1.3.2
+      - uses: Living-Proof-Labs/pypi-action/.github/actions/dispatch-pypi@51a2e3fc429949b665b2ba92b8b35376ac63d2e6 # v1.3.6
         with:
           tag: ${{ needs.release.outputs.git-tag }}
           source-sha: ${{ needs.release.outputs.commit }}
