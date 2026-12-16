@@ -20,7 +20,7 @@ jobs:
       legacy-artifact-id: ${{ steps.legacy_name_action.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/living-proof-labs/livingproof:17.0.3-development@sha256:90c557decf39e36040e39736e74c54c3ad461b06e5e67617737935ca39933fa5
+      image: ghcr.io/living-proof-labs/livingproof:17.0.15-development@sha256:36d30513f688da614da2586e76846e1636caf6f1babc68a812e6990c98839275
       options: --user root
     env:
       UV_PROJECT_ENVIRONMENT: .venv
@@ -89,7 +89,7 @@ jobs:
       actions: read
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/living-proof-labs/livingproof:17.0.3-development@sha256:90c557decf39e36040e39736e74c54c3ad461b06e5e67617737935ca39933fa5
+      image: ghcr.io/living-proof-labs/livingproof:17.0.15-development@sha256:36d30513f688da614da2586e76846e1636caf6f1babc68a812e6990c98839275
       options: --user root
     env:
       UV_PROJECT_ENVIRONMENT: .venv
@@ -135,7 +135,7 @@ jobs:
     if: github.event_name == 'pull_request' && github.base_ref == 'main'
     permissions:
       contents: read
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@v1.5.6
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@v1.5.11
   verification-gate:
     name: Repository verification gate
     if: always()
@@ -144,7 +144,7 @@ jobs:
     timeout-minutes: 10
     permissions: {}
     steps:
-      - uses: Living-Proof-Labs/release-action/.github/actions/verification-gate@v1.5.6
+      - uses: Living-Proof-Labs/release-action/.github/actions/verification-gate@v1.5.11
         with:
           needs: ${{ toJSON(needs) }}
           required-jobs: verify, verify-fixture-load, release-candidate
