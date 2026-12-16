@@ -407,12 +407,13 @@ def main() -> None:
                 for entry in rev_limit2_index.get("runs", [])
             }
             by_rev = {
-                manifest.get("revision"): (run_id, manifest)
+                manifest.get("revision", 1): (run_id, manifest)
                 for run_id, manifest in rev_manifests.items()
             }
             if set(by_rev) != {1, 2}:
                 raise AssertionError(
-                    f"Expected revisions {{1, 2}}, got {sorted(by_rev)!r} in {rev_manifests!r}"
+                    f"Expected revisions {{1, 2}}, got {sorted(by_rev, key=str)!r} in "
+                    f"{rev_manifests!r}"
                 )
             rev2_id, rev2_manifest = by_rev[2]
             rev1_id, _ = by_rev[1]
