@@ -1455,3 +1455,46 @@ def test_resolve_default_branch_requires_non_empty_string():
             "tok",
             json_fetcher=lambda _u, _t: {"default_branch": ""},
         )
+
+
+def test_load_workflow_artifact_stops_scanning_once_limit_is_met(tmp_path):
+    first_id = "0194f0f0-0000-7000-8000-000000000041"
+    first_archive = _make_run_archive(tmp_path / "r200", first_id)
+    fetched_run_artifacts: list[str] = []
+
+    def fake_json_fetch(url: str, _token: str) -> dict:
+        if url.endswith("/repos/Living-Proof-Labs/demo"):
+            return {"default_branch": "main"}
+        if "/actions/workflows?" in url:
+            return {
+                "workflows": [{"id": 101, "name": "Verify", "path": ".github/workflows/verify.yml"}]
+            }
+        if "/actions/workflows/101/runs?" in url:
+            if "&page=2" in url:
+                raise AssertionError("load_workflow_artifact should not fetch page 2")
+            return {
+                "workflow_runs": [
+                    {"id": 200, "event": "push", "head_branch": "main"},
+                    *[
+                        {"id": 199 - i, "event": "push", "head_branch": "main"}
+                        for i in range(adapter.MAX_PAGE_LIMIT - 1)
+                    ],
+                ]
+            }
+        fetched_run_artifacts.append(url)
+        if "/actions/runs/200/artifacts?" in url:
+            return {"artifacts": [{"id": 800, "name": "livingproof-results-200", "expired": False}]}
+        raise AssertionError(f"load_workflow_artifact scanned extra run artifacts: {url}")
+
+    loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        tmp_path / "out",
+        "tok",
+        limit=1,
+        json_fetcher=fake_json_fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: first_archive if aid == "800" else b"",
+    )
+    assert loaded["runs"] == [first_id]
+    assert len(fetched_run_artifacts) == 1

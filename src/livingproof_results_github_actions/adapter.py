@@ -177,20 +177,11 @@ def _github_get_json(url: str, token: str) -> dict[str, Any]:
     return json.loads(raw.decode("utf-8"))
 
 
-_PULL_REQUEST_EVENTS = frozenset(
-    {
-        "pull_request",
-        "pull_request_target",
-        "pull_request_review",
-        "pull_request_review_comment",
-        "pull_request_comment",
-    }
-)
 _MAX_RUN_PAGES = 30
 
 
 def _is_pull_request_event(event: str) -> bool:
-    return event in _PULL_REQUEST_EVENTS or event.startswith("pull_request")
+    return event.startswith("pull_request")
 
 
 def resolve_default_branch(
@@ -261,7 +252,7 @@ def resolve_workflow_id(
     raise FileNotFoundError(f"Workflow {target!r} was not found in {owner}/{repo}.")
 
 
-def list_workflow_artifacts_page(
+def _collect_workflow_artifacts(
     owner: str,
     repo: str,
     workflow: str,
@@ -270,12 +261,9 @@ def list_workflow_artifacts_page(
     name_prefix: str | None = None,
     include_expired: bool = False,
     include_pull_requests: bool = False,
-    limit: int = DEFAULT_PAGE_LIMIT,
-    offset: int = 0,
+    max_items: int | None = None,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
-) -> Page[dict[str, Any]]:
-    """List artifacts from default-branch runs of ``workflow`` (plus PR runs when requested)."""
-    valid_limit, valid_offset = _validate_pagination(limit, offset)
+) -> list[dict[str, Any]]:
     fetch = json_fetcher or _github_get_json
     default_branch = resolve_default_branch(owner, repo, token, json_fetcher=fetch)
     workflow_id = resolve_workflow_id(owner, repo, workflow, token, json_fetcher=fetch)
@@ -332,11 +320,40 @@ def list_workflow_artifacts_page(
                             "expired": bool(item.get("expired", False)),
                         }
                     )
+                    if max_items is not None and len(filtered) >= max_items:
+                        return filtered[:max_items]
                 if len(art_batch) < MAX_PAGE_LIMIT:
                     break
         if len(batch) < MAX_PAGE_LIMIT:
             break
+    return filtered
 
+
+def list_workflow_artifacts_page(
+    owner: str,
+    repo: str,
+    workflow: str,
+    token: str,
+    *,
+    name_prefix: str | None = None,
+    include_expired: bool = False,
+    include_pull_requests: bool = False,
+    limit: int = DEFAULT_PAGE_LIMIT,
+    offset: int = 0,
+    json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
+) -> Page[dict[str, Any]]:
+    """List artifacts from default-branch runs of ``workflow`` (plus PR runs when requested)."""
+    valid_limit, valid_offset = _validate_pagination(limit, offset)
+    filtered = _collect_workflow_artifacts(
+        owner,
+        repo,
+        workflow,
+        token,
+        name_prefix=name_prefix,
+        include_expired=include_expired,
+        include_pull_requests=include_pull_requests,
+        json_fetcher=json_fetcher,
+    )
     items = filtered[valid_offset : valid_offset + valid_limit]
     return Page(
         items=items,
@@ -659,18 +676,17 @@ def load_workflow_artifact(
     """Load up to ``limit`` matching artifacts from historical runs of ``workflow``."""
     if limit < 1:
         raise ValueError("limit must be at least 1.")
-    page = list_workflow_artifacts_page(
+    items = _collect_workflow_artifacts(
         owner,
         repo,
         workflow,
         token,
         name_prefix=name_prefix,
-        limit=limit,
-        offset=0,
         include_pull_requests=include_pull_requests,
+        max_items=limit,
         json_fetcher=json_fetcher,
     )
-    if not page.items:
+    if not items:
         if not include_pull_requests:
             raise FileNotFoundError(
                 f"No active default-branch artifacts found for workflow {workflow!r} "
@@ -684,7 +700,7 @@ def load_workflow_artifact(
     seen_runs: set[str] = set()
     with tempfile.TemporaryDirectory(prefix="livingproof-stage-") as stage_root:
         stage_dir = Path(stage_root) / "results"
-        for item in page.items:
+        for item in items:
             _, _, artifact_id = parse_run_ref(item["run_ref"])
             archive_bytes = fetcher(owner, repo, artifact_id, token)
             for folder in materialize_results_zip(archive_bytes, stage_dir):

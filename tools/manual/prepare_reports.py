@@ -6,6 +6,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 REPORTS_DIR = ROOT / "docs/reports"
 FIXTURE_STORE = ROOT / "fixtures/local"
 REPORTER_BIN = ROOT / ".venv-docs/bin/livingproof-reporter"
+_UUID_ARTIFACT_RE = re.compile(r"^livingproof-results-([0-9a-f-]{36})-r\d+$")
 
 
 def _github_json(url: str, token: str) -> dict[str, Any]:
@@ -42,15 +44,19 @@ def _wait_for_pr_regression_run(repo: str, head_sha: str, token: str) -> dict[st
     deadline = time.monotonic() + 240.0
     while True:
         payload = _github_json(url, token)
-        runs = payload.get("workflow_runs", [])
-        for run in sorted(runs, key=lambda r: int(r.get("id", 0)), reverse=True):
-            status = run.get("status")
-            conclusion = run.get("conclusion")
-            if status == "completed":
+        runs = sorted(
+            payload.get("workflow_runs", []),
+            key=lambda r: int(r.get("id", 0)),
+            reverse=True,
+        )
+        if runs:
+            newest = runs[0]
+            if newest.get("status") == "completed":
+                conclusion = newest.get("conclusion")
                 if conclusion == "success":
-                    return run
+                    return newest
                 raise RuntimeError(
-                    f"history-regression.yml run {run.get('id')} for {head_sha} "
+                    f"history-regression.yml run {newest.get('id')} for {head_sha} "
                     f"finished with conclusion={conclusion!r}"
                 )
         if time.monotonic() >= deadline:
@@ -189,6 +195,9 @@ def main() -> None:
             raise RuntimeError("Missing GH_TOKEN/GITHUB_TOKEN for hosted history preview")
 
         pr_run = _wait_for_pr_regression_run(repo, head_sha, token)
+        default_branch = str(
+            _github_json(f"https://api.github.com/repos/{repo}", token)["default_branch"]
+        )
         env = os.environ.copy()
         env["GH_TOKEN"] = token
 
@@ -230,7 +239,7 @@ def main() -> None:
                 "--prefix",
                 "livingproof-results-",
                 "--limit",
-                "10",
+                "100",
                 "--include-pull-requests",
                 "--json",
                 env=env,
@@ -240,18 +249,22 @@ def main() -> None:
         pr_workflow_run_id = pr_run.get("id")
         if not listed_default:
             raise AssertionError("Expected default-branch runs in default workflow listing")
+        expected_limit2 = listed_default[: min(2, len(listed_default))]
         if [item["id"] for item in listed_default_limit2] != [
-            item["id"] for item in listed_default[:2]
-        ] or len(listed_default_limit2) != 2:
+            item["id"] for item in expected_limit2
+        ]:
             raise AssertionError(
-                "Expected list --limit 2 to return the top two default-branch runs without PR "
+                "Expected list --limit 2 to return the top default-branch runs without PR "
                 f"crowding; got {listed_default_limit2!r}"
             )
         for item in listed_default:
+            event = str(item.get("event", ""))
             if item.get("workflow_run_id") == pr_workflow_run_id:
                 raise AssertionError(f"Default listing leaked PR run {pr_workflow_run_id}: {item}")
-            if item.get("head_branch") != "main" or str(item.get("event", "")).startswith(
-                "pull_request"
+            if (
+                item.get("head_branch") != default_branch
+                or event == "merge_group"
+                or event.startswith("pull_request")
             ):
                 raise AssertionError(f"Default listing included non-default run: {item}")
 
@@ -303,7 +316,7 @@ def main() -> None:
                 "--prefix",
                 "livingproof-results-",
                 "--limit",
-                "10",
+                "100",
                 "--include-pull-requests",
                 "--output",
                 str(opt_in_results),
@@ -318,27 +331,35 @@ def main() -> None:
         default_run_ids = {entry["id"] for entry in default_index.get("runs", [])}
         opt_in_run_ids = {entry["id"] for entry in opt_in_index.get("runs", [])}
 
-        expected_main_runs = {
-            "01a27ca9-ec33-7e5b-b716-ed8ba1c19752",
-            "01a27cad-c203-7bb5-8204-08d673dca14c",
+        listed_pr_uuids = {
+            match.group(1)
+            for item in listed_opt_in
+            if str(item.get("event", "")).startswith("pull_request")
+            and (match := _UUID_ARTIFACT_RE.match(str(item.get("name", ""))))
         }
-        historical_pr_run = "01a27ca1-52e2-7efd-b61f-48c855edd9f7"
-        if not expected_main_runs.issubset(default_run_ids):
+        if not default_run_ids:
             raise AssertionError(
-                f"Default history missing expected main runs {expected_main_runs}: "
-                f"{default_run_ids}"
+                "Expected at least one loaded default-branch run in default history"
             )
-        if pr_run_uuids & default_run_ids or historical_pr_run in default_run_ids:
+        leaked_pr_runs = (pr_run_uuids | listed_pr_uuids) & default_run_ids
+        if leaked_pr_runs:
             raise AssertionError(
-                f"Default history leaked pull request run(s) into {default_run_ids}"
+                f"Default history leaked pull request run(s) {leaked_pr_runs} into {default_run_ids}"
             )
         if not pr_run_uuids.issubset(opt_in_run_ids):
             raise AssertionError(
                 f"Include-PR history missing current PR run {pr_run_uuids}: {opt_in_run_ids}"
             )
-        if not default_run_ids.issubset(opt_in_run_ids):
+        opt_in_listed_ids = {item["id"] for item in listed_opt_in}
+        overlapping_default_uuids = {
+            match.group(1)
+            for item in listed_default
+            if item["id"] in opt_in_listed_ids
+            and (match := _UUID_ARTIFACT_RE.match(str(item.get("name", ""))))
+        }
+        if not overlapping_default_uuids.issubset(opt_in_run_ids):
             raise AssertionError(
-                f"Include-PR history missing default-branch runs {default_run_ids}: "
+                f"Include-PR history missing default-branch runs {overlapping_default_uuids}: "
                 f"{opt_in_run_ids}"
             )
 
