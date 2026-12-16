@@ -412,36 +412,43 @@ def list_artifacts_page(
     include_expired: bool = False,
     limit: int = DEFAULT_PAGE_LIMIT,
     offset: int = 0,
-    fetcher: Callable[[str, str, str], dict[str, Any]] | None = None,
+    json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> Page[dict[str, Any]]:
-    """List GitHub Actions artifacts for ``owner/repo`` with pagination."""
-    valid_limit, valid_offset = _validate_pagination(limit, offset)
-    if fetcher is not None:
-        payload = fetcher(owner, repo, token)
-    else:
-        url = f"https://api.github.com/repos/{owner}/{repo}/actions/artifacts?per_page={MAX_PAGE_LIMIT}"
-        payload = _github_get_json(url, token)
+    """List GitHub Actions artifacts for ``owner/repo``, paging the GitHub listing itself.
 
-    artifacts = payload.get("artifacts", [])
+    GitHub's ``name`` filter is an exact match, so a prefix is applied here, to every server
+    page, before ``limit`` and ``offset``. An artifact that matches only on a later server page
+    is therefore found. At most ``_MAX_RUN_PAGES`` server pages are read.
+    """
+    valid_limit, valid_offset = _validate_pagination(limit, offset)
+    fetch = json_fetcher or _github_get_json
     filtered: list[dict[str, Any]] = []
-    for item in artifacts:
-        if not include_expired and item.get("expired", False):
-            continue
-        name = str(item.get("name", ""))
-        if name_prefix and not name.startswith(name_prefix):
-            continue
-        artifact_id = item.get("id")
-        filtered.append(
-            {
-                "id": artifact_id,
-                "name": name,
-                "run_ref": f"{owner}/{repo}#{artifact_id}",
-                "size_in_bytes": item.get("size_in_bytes"),
-                "created_at": item.get("created_at"),
-                "expires_at": item.get("expires_at"),
-                "expired": bool(item.get("expired", False)),
-            }
+    for server_page in range(1, _MAX_RUN_PAGES + 1):
+        url = (
+            f"https://api.github.com/repos/{owner}/{repo}/actions/artifacts"
+            f"?per_page={MAX_PAGE_LIMIT}&page={server_page}"
         )
+        artifacts = fetch(url, token).get("artifacts", [])
+        for item in artifacts:
+            if not include_expired and item.get("expired", False):
+                continue
+            name = str(item.get("name", ""))
+            if name_prefix and not name.startswith(name_prefix):
+                continue
+            artifact_id = item.get("id")
+            filtered.append(
+                {
+                    "id": artifact_id,
+                    "name": name,
+                    "run_ref": f"{owner}/{repo}#{artifact_id}",
+                    "size_in_bytes": item.get("size_in_bytes"),
+                    "created_at": item.get("created_at"),
+                    "expires_at": item.get("expires_at"),
+                    "expired": bool(item.get("expired", False)),
+                }
+            )
+        if len(artifacts) < MAX_PAGE_LIMIT:
+            break
 
     items = filtered[valid_offset : valid_offset + valid_limit]
     return Page(

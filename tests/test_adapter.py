@@ -414,8 +414,8 @@ def test_repeating_a_load_is_a_no_op(tmp_path, fixture_archive):
     assert snapshot(out) == first
 
 
-def test_list_artifacts_pagination_and_filtering():
-    def fake_fetch(_owner, _repo, _token):
+def test_list_artifacts_filters_prefix_and_expired():
+    def fake_json(_url, _token):
         return {
             "artifacts": [
                 {"id": 1, "name": "results-a", "expired": False, "size_in_bytes": 10},
@@ -429,10 +429,49 @@ def test_list_artifacts_pagination_and_filtering():
         "demo",
         "tok",
         name_prefix="results-",
-        fetcher=fake_fetch,
+        json_fetcher=fake_json,
     )
     assert page.total == 1
     assert page.items[0]["run_ref"] == "Living-Proof-Labs/demo#1"
+
+
+def test_list_artifacts_finds_a_run_prefix_match_that_is_only_on_server_page_two():
+    run_uuid = "0193a8f0-0000-7000-8000-000000000001"
+    wanted = f"livingproof-results-{run_uuid}-r1"
+    requested = []
+
+    def fake_json(url, _token):
+        requested.append(url)
+        if url.endswith("&page=1"):
+            return {
+                "artifacts": [
+                    {"id": n, "name": f"livingproof-results-{n}-1"} for n in range(1, 101)
+                ]
+            }
+        assert url.endswith("&page=2"), url
+        return {"artifacts": [{"id": 500, "name": wanted}]}
+
+    page = adapter.list_artifacts_page(
+        "o",
+        "r",
+        "tok",
+        name_prefix=f"livingproof-results-{run_uuid}-r",
+        json_fetcher=fake_json,
+    )
+    assert [item["name"] for item in page.items] == [wanted]
+    assert page.total == 1
+    assert len(requested) == 2
+
+
+def test_list_artifacts_offset_and_limit_span_server_pages():
+    def fake_json(url, _token):
+        if url.endswith("&page=1"):
+            return {"artifacts": [{"id": n, "name": f"a-{n}"} for n in range(1, 101)]}
+        return {"artifacts": [{"id": n, "name": f"a-{n}"} for n in range(101, 106)]}
+
+    page = adapter.list_artifacts_page("o", "r", "tok", limit=10, offset=98, json_fetcher=fake_json)
+    assert [item["id"] for item in page.items] == list(range(99, 106))
+    assert page.total == 105
 
 
 class _HttpBody:
