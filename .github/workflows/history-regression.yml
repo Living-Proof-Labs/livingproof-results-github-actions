@@ -99,3 +99,179 @@ jobs:
           source: ${{ runner.temp }}/regression-store
           run-id: ${{ steps.make_run.outputs.run-id }}
           retention-days: '30'
+
+  save-revision-regression:
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/living-proof-labs/livingproof:17.0.17-development@sha256:22e02e6da5e566488bf80e9879fae056f61a131f351a58e07105e33620a168cc
+      options: --user root
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Trust the workspace checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Create mock runs A-r1, B-r1, and Verifier-produced A-r2
+        id: make_runs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          /opt/livingproof/bin/python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import time
+          from pathlib import Path
+          from livingproof_results import RunWriter, save_run
+
+          event_name = os.environ["EVENT_NAME"]
+          branch = os.environ["HEAD_REF"] or os.environ["REF_NAME"]
+          sha = os.environ["SHA"]
+          run_url = (
+              f"{os.environ['SERVER_URL']}/{os.environ['REPOSITORY']}"
+              f"/actions/runs/{os.environ['RUN_ID']}"
+          )
+          root = Path(os.environ["RUNNER_TEMP"]) / "revision-regression"
+
+          def make_mock(name: str, trial: str) -> tuple[Path, str]:
+              src = root / f"{name}-src"
+              evidence = root / f"{name}-context.json"
+              evidence.parent.mkdir(parents=True, exist_ok=True)
+              writer = RunWriter(src)
+              evidence.write_text(
+                  json.dumps(
+                      {
+                          "run_id": writer.id,
+                          "snapshot": name,
+                          "event": event_name,
+                          "branch": branch,
+                          "commit": sha,
+                          "ci_run_url": run_url,
+                      },
+                      indent=2,
+                  )
+                  + "\n",
+                  encoding="utf-8",
+              )
+              writer.add_file(
+                  evidence,
+                  "file",
+                  title="Workflow run context",
+                  description=(
+                      "GitHub Actions event, branch, and run identifier for revision regression."
+                  ),
+                  dest="media/context.json",
+              )
+              writer.add_evaluator(
+                  "history-regression",
+                  title="History regression fixture",
+                  version="1.0.0",
+                  verdict="PASS",
+              )
+              writer.finish(
+                  trial=trial,
+                  verdict="PASS",
+                  provenance={
+                      "commit": sha,
+                      "ci_run_url": run_url,
+                      "robot": {"name": "regression-fixture"},
+                  },
+              )
+              store = root / f"store-{name}"
+              save_run(store, src)
+              return store, writer.id
+
+          store_a1, id_a = make_mock("a-r1", f"revision-regression-a-{event_name}")
+          time.sleep(0.01)
+          store_b1, id_b = make_mock("b-r1", f"revision-regression-b-{event_name}")
+
+          bundle_dir = root / "bundle"
+          eval_dir = bundle_dir / "evaluators" / "late-review"
+          eval_dir.mkdir(parents=True, exist_ok=True)
+          (eval_dir / "result.json").write_text(
+              json.dumps({"verdict": "PASS", "summary": "Verifier-indexed revision 2."}) + "\n",
+              encoding="utf-8",
+          )
+          bundle_json = bundle_dir / "bundle.json"
+          bundle_json.write_text(
+              json.dumps(
+                  [
+                      {
+                          "evaluator": {
+                              "id": "late-review",
+                              "title": "Late review fixture",
+                              "version": "1.0.0",
+                              "verdict": "PASS",
+                          },
+                          "files": [
+                              {
+                                  "path": "evaluators/late-review/result.json",
+                                  "role": "evaluator-result",
+                                  "title": "Late review result",
+                                  "description": (
+                                      "Recorded evaluator result added by Verifier in revision 2."
+                                  ),
+                              }
+                          ],
+                      }
+                  ],
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+
+          a_r2_folder = root / "a-r2-src"
+          subprocess.run(
+              [
+                  "/opt/livingproof/bin/livingproof-verifier",
+                  "update-evaluator",
+                  "--run",
+                  str(store_a1 / "runs" / id_a),
+                  "--bundle",
+                  str(bundle_json),
+                  "--output",
+                  str(a_r2_folder),
+              ],
+              check=True,
+          )
+          store_a2 = root / "store-a-r2"
+          save_run(store_a2, a_r2_folder)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"run-id-a={id_a}\n")
+              out.write(f"run-id-b={id_b}\n")
+              out.write(f"store-a1={store_a1}\n")
+              out.write(f"store-b1={store_b1}\n")
+              out.write(f"store-a2={store_a2}\n")
+          print(f"Prepared A={id_a} (r1, Verifier r2) and B={id_b} (r1)")
+          PY
+      - name: Stage and upload A-r1
+        uses: ./
+        with:
+          source: ${{ steps.make_runs.outputs.store-a1 }}
+          run-id: ${{ steps.make_runs.outputs.run-id-a }}
+          artifact-name: revision-regression-${{ github.run_id }}-a-r1
+          retention-days: '30'
+      - name: Stage and upload B-r1
+        uses: ./
+        with:
+          source: ${{ steps.make_runs.outputs.store-b1 }}
+          run-id: ${{ steps.make_runs.outputs.run-id-b }}
+          artifact-name: revision-regression-${{ github.run_id }}-b-r1
+          retention-days: '30'
+      - name: Stage and upload Verifier-produced A-r2
+        uses: ./
+        with:
+          source: ${{ steps.make_runs.outputs.store-a2 }}
+          run-id: ${{ steps.make_runs.outputs.run-id-a }}
+          artifact-name: revision-regression-${{ github.run_id }}-a-r2
+          retention-days: '30'

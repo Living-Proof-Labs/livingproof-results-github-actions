@@ -194,8 +194,9 @@ def stage_command(
     default=1,
     show_default=True,
     help=(
-        "Maximum number of recent workflow artifacts to list in index.json when --workflow "
-        "is set. One more is fetched to record whether older runs exist."
+        "Maximum number of recent distinct runs to list in index.json when --workflow "
+        "is set. Candidate artifacts are verified to select each run's latest revision, and "
+        "one older distinct run is kept when present to record more_available."
     ),
 )
 @click.option(

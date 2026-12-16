@@ -19,6 +19,11 @@ jobs:
       artifact-name: ${{ steps.fixture_action.outputs.artifact-name }}
       legacy-artifact-name: ${{ steps.legacy_name_action.outputs.artifact-name }}
       legacy-artifact-id: ${{ steps.legacy_name_action.outputs.artifact-id }}
+      rev-run-id-a: ${{ steps.revision_fixtures.outputs.run-id-a }}
+      rev-run-id-b: ${{ steps.revision_fixtures.outputs.run-id-b }}
+      rev-a1-id: ${{ steps.revision_a1.outputs.artifact-id }}
+      rev-b1-id: ${{ steps.revision_b1.outputs.artifact-id }}
+      rev-a2-id: ${{ steps.revision_a2.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/living-proof-labs/livingproof:17.0.17-development@sha256:22e02e6da5e566488bf80e9879fae056f61a131f351a58e07105e33620a168cc
@@ -52,6 +57,123 @@ jobs:
         uses: ./
         with:
           source: fixtures/local
+          retention-days: '1'
+      - name: Create mock runs A-r1, B-r1, and Verifier-produced A-r2
+        id: revision_fixtures
+        run: |
+          /opt/livingproof/bin/python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import time
+          from pathlib import Path
+          from livingproof_results import RunWriter, save_run
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "verify-revision-fixtures"
+
+          def make_mock(name: str, trial: str) -> tuple[Path, str]:
+              src = root / f"{name}-src"
+              evidence = root / f"{name}.txt"
+              evidence.parent.mkdir(parents=True, exist_ok=True)
+              evidence.write_text(f"fixture {name}\n", encoding="utf-8")
+              writer = RunWriter(src)
+              writer.add_file(
+                  evidence,
+                  "file",
+                  title="Mock evidence",
+                  description="Mock run evidence for revision history verification.",
+                  dest="media/sample.txt",
+              )
+              writer.add_evaluator("mock-eval", title="Mock evaluator", version="1.0.0", verdict="PASS")
+              writer.finish(trial=trial, verdict="PASS", provenance={"robot": {"name": "fixture-bot"}})
+              store = root / f"store-{name}"
+              save_run(store, src)
+              return store, writer.id
+
+          store_a1, id_a = make_mock("a-r1", "verify-revision-a")
+          time.sleep(0.01)
+          store_b1, id_b = make_mock("b-r1", "verify-revision-b")
+
+          bundle_dir = root / "bundle"
+          eval_dir = bundle_dir / "evaluators" / "late-review"
+          eval_dir.mkdir(parents=True, exist_ok=True)
+          (eval_dir / "result.json").write_text(
+              json.dumps({"verdict": "PASS", "summary": "Verifier-indexed revision 2."}) + "\n",
+              encoding="utf-8",
+          )
+          bundle_json = bundle_dir / "bundle.json"
+          bundle_json.write_text(
+              json.dumps(
+                  [
+                      {
+                          "evaluator": {
+                              "id": "late-review",
+                              "title": "Late review fixture",
+                              "version": "1.0.0",
+                              "verdict": "PASS",
+                          },
+                          "files": [
+                              {
+                                  "path": "evaluators/late-review/result.json",
+                                  "role": "evaluator-result",
+                                  "title": "Late review result",
+                                  "description": "Recorded evaluator result added by Verifier in revision 2.",
+                              }
+                          ],
+                      }
+                  ],
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          a_r2_folder = root / "a-r2-src"
+          subprocess.run(
+              [
+                  "/opt/livingproof/bin/livingproof-verifier",
+                  "update-evaluator",
+                  "--run",
+                  str(store_a1 / "runs" / id_a),
+                  "--bundle",
+                  str(bundle_json),
+                  "--output",
+                  str(a_r2_folder),
+              ],
+              check=True,
+          )
+          store_a2 = root / "store-a-r2"
+          save_run(store_a2, a_r2_folder)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"run-id-a={id_a}\n")
+              out.write(f"run-id-b={id_b}\n")
+              out.write(f"store-a1={store_a1}\n")
+              out.write(f"store-b1={store_b1}\n")
+              out.write(f"store-a2={store_a2}\n")
+          PY
+      - name: Upload A-r1 revision fixture
+        id: revision_a1
+        uses: ./
+        with:
+          source: ${{ steps.revision_fixtures.outputs.store-a1 }}
+          run-id: ${{ steps.revision_fixtures.outputs.run-id-a }}
+          artifact-name: revision-history-${{ github.run_id }}-${{ github.run_attempt }}-a-r1
+          retention-days: '1'
+      - name: Upload B-r1 revision fixture
+        id: revision_b1
+        uses: ./
+        with:
+          source: ${{ steps.revision_fixtures.outputs.store-b1 }}
+          run-id: ${{ steps.revision_fixtures.outputs.run-id-b }}
+          artifact-name: revision-history-${{ github.run_id }}-${{ github.run_attempt }}-b-r1
+          retention-days: '1'
+      - name: Upload Verifier-produced A-r2 revision fixture
+        id: revision_a2
+        uses: ./
+        with:
+          source: ${{ steps.revision_fixtures.outputs.store-a2 }}
+          run-id: ${{ steps.revision_fixtures.outputs.run-id-a }}
+          artifact-name: revision-history-${{ github.run_id }}-${{ github.run_attempt }}-a-r2
           retention-days: '1'
       - name: Publish test results
         id: report
@@ -138,6 +260,98 @@ jobs:
             uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}#$ARTIFACT_ID" --output "$DIRECT"
             uv run --locked --no-sync --no-python-downloads livingproof-results verify "$DIRECT/runs/0193a8f0-0000-7000-8000-000000000001"
           done
+  verify-revision-history:
+    needs: [verify]
+    if: github.event.action != 'closed' && needs.verify.outputs.rev-a2-id != ''
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/living-proof-labs/livingproof:17.0.17-development@sha256:22e02e6da5e566488bf80e9879fae056f61a131f351a58e07105e33620a168cc
+      options: --user root
+    env:
+      UV_PROJECT_ENVIRONMENT: .venv
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Trust the workspace checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: task setup
+      - name: Verify workflow-history revision selection with A-r1, B-r1, and Verifier-produced A-r2
+        if: github.event_name != 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REV_PREFIX: revision-history-${{ github.run_id }}-${{ github.run_attempt }}-
+          RUN_A: ${{ needs.verify.outputs.rev-run-id-a }}
+          RUN_B: ${{ needs.verify.outputs.rev-run-id-b }}
+        run: |
+          WORKFLOW_FILE="${WORKFLOW_REF%%@*}"
+          WORKFLOW_FILE="${WORKFLOW_FILE##*/}"
+          : "${WORKFLOW_FILE:?WORKFLOW_FILE is empty}"
+          PR_FLAG=""
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            PR_FLAG="--include-pull-requests"
+          fi
+          for LIMIT in 3 2; do
+            OUT="${{ runner.temp }}/revision-limit-$LIMIT"
+            uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load \
+              "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix "$REV_PREFIX" \
+              --limit "$LIMIT" $PR_FLAG --output "$OUT"
+            uv run --locked --no-sync --no-python-downloads livingproof-results verify "$OUT"
+            OUT="$OUT" LIMIT="$LIMIT" uv run --locked --no-sync --no-python-downloads python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from livingproof_results import assert_conforms
+
+          out = Path(os.environ["OUT"])
+          run_a = os.environ["RUN_A"]
+          run_b = os.environ["RUN_B"]
+          assert_conforms(out)
+          index = json.loads((out / "index.json").read_text(encoding="utf-8"))
+          assert index["limit"] == int(os.environ["LIMIT"]), index
+          assert index["count"] == 2, index
+          assert index["more_available"] is False, index
+          assert [entry["id"] for entry in index["runs"]] == [run_a, run_b], index
+          manifest_a = json.loads((out / "runs" / run_a / "run.json").read_text(encoding="utf-8"))
+          manifest_b = json.loads((out / "runs" / run_b / "run.json").read_text(encoding="utf-8"))
+          assert manifest_a["revision"] == 2, manifest_a
+          assert [ev["id"] for ev in manifest_a["evaluators"]] == ["mock-eval", "late-review"], manifest_a
+          assert manifest_b.get("revision", 1) == 1, manifest_b
+          PY
+          done
+      - name: Verify exact artifact-ID loads for A-r1 and A-r2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_A: ${{ needs.verify.outputs.rev-run-id-a }}
+          A1_ID: ${{ needs.verify.outputs.rev-a1-id }}
+          A2_ID: ${{ needs.verify.outputs.rev-a2-id }}
+        run: |
+          for SPEC in "$A1_ID:1" "$A2_ID:2"; do
+            ART_ID="${SPEC%%:*}"
+            EXPECTED_REV="${SPEC##*:}"
+            DIRECT="${{ runner.temp }}/rev-direct-$ART_ID"
+            uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load \
+              "${{ github.repository }}#$ART_ID" --output "$DIRECT"
+            uv run --locked --no-sync --no-python-downloads livingproof-results verify "$DIRECT/runs/$RUN_A"
+            DIRECT="$DIRECT" EXPECTED_REV="$EXPECTED_REV" uv run --locked --no-sync --no-python-downloads python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          manifest = json.loads(
+              (Path(os.environ["DIRECT"]) / "runs" / os.environ["RUN_A"] / "run.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+          assert manifest.get("revision", 1) == int(os.environ["EXPECTED_REV"]), manifest
+          PY
+          done
   manual:
     if: github.event.action != 'closed'
     permissions:
@@ -152,7 +366,7 @@ jobs:
   verification-gate:
     name: Repository verification gate
     if: always() && github.event.action != 'closed'
-    needs: [verify, verify-fixture-load, manual, release-candidate]
+    needs: [verify, verify-fixture-load, verify-revision-history, manual, release-candidate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
@@ -160,5 +374,5 @@ jobs:
       - uses: Living-Proof-Labs/release-action/.github/actions/verification-gate@v1.5.15
         with:
           needs: ${{ toJSON(needs) }}
-          required-jobs: verify, verify-fixture-load, manual, release-candidate
+          required-jobs: verify, verify-fixture-load, verify-revision-history, manual, release-candidate
           allowed-skips: '{"push":["release-candidate"],"workflow_dispatch":["release-candidate"],"merge_group":["release-candidate"]}'
