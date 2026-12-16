@@ -207,8 +207,79 @@ def main() -> None:
             )
         )["items"]
 
+        listed_default_limit2 = json.loads(
+            _run_cli(
+                "list",
+                repo,
+                "--workflow",
+                "history-regression.yml",
+                "--prefix",
+                "livingproof-results-",
+                "--limit",
+                "2",
+                "--json",
+                env=env,
+            )
+        )["items"]
+        listed_opt_in = json.loads(
+            _run_cli(
+                "list",
+                repo,
+                "--workflow",
+                "history-regression.yml",
+                "--prefix",
+                "livingproof-results-",
+                "--limit",
+                "10",
+                "--include-pull-requests",
+                "--json",
+                env=env,
+            )
+        )["items"]
+
+        pr_workflow_run_id = pr_run.get("id")
+        if not listed_default:
+            raise AssertionError("Expected default-branch runs in default workflow listing")
+        if [item["id"] for item in listed_default_limit2] != [
+            item["id"] for item in listed_default[:2]
+        ] or len(listed_default_limit2) != 2:
+            raise AssertionError(
+                "Expected list --limit 2 to return the top two default-branch runs without PR "
+                f"crowding; got {listed_default_limit2!r}"
+            )
+        for item in listed_default:
+            if item.get("workflow_run_id") == pr_workflow_run_id:
+                raise AssertionError(f"Default listing leaked PR run {pr_workflow_run_id}: {item}")
+            if item.get("head_branch") != "main" or str(item.get("event", "")).startswith(
+                "pull_request"
+            ):
+                raise AssertionError(f"Default listing included non-default run: {item}")
+
+        pr_items = [
+            item for item in listed_opt_in if item.get("workflow_run_id") == pr_workflow_run_id
+        ]
+        if not pr_items:
+            raise AssertionError(
+                f"Opt-in listing did not include PR workflow run {pr_workflow_run_id}: "
+                f"{listed_opt_in!r}"
+            )
+
         with tempfile.TemporaryDirectory() as tmp:
-            default_results = Path(tmp) / "default-results"
+            tmp_path = Path(tmp)
+            pr_single_dir = tmp_path / "pr-single"
+            default_results = tmp_path / "default-results"
+            opt_in_results = tmp_path / "include-pr-results"
+
+            _run_cli(
+                "load",
+                pr_items[0]["run_ref"],
+                "--output",
+                str(pr_single_dir),
+                env=env,
+            )
+            pr_single_index = json.loads((pr_single_dir / "index.json").read_text(encoding="utf-8"))
+            pr_run_uuids = {entry["id"] for entry in pr_single_index.get("runs", [])}
+
             _run_cli(
                 "load",
                 repo,
@@ -224,24 +295,82 @@ def main() -> None:
             )
             _assemble(default_results, REPORTS_DIR / "default")
 
+            _run_cli(
+                "load",
+                repo,
+                "--workflow",
+                "history-regression.yml",
+                "--prefix",
+                "livingproof-results-",
+                "--limit",
+                "10",
+                "--include-pull-requests",
+                "--output",
+                str(opt_in_results),
+                env=env,
+            )
+            _assemble(opt_in_results, REPORTS_DIR / "include-pr")
+
         default_index = json.loads((REPORTS_DIR / "default/index.json").read_text(encoding="utf-8"))
+        opt_in_index = json.loads(
+            (REPORTS_DIR / "include-pr/index.json").read_text(encoding="utf-8")
+        )
+        default_run_ids = {entry["id"] for entry in default_index.get("runs", [])}
+        opt_in_run_ids = {entry["id"] for entry in opt_in_index.get("runs", [])}
+
+        expected_main_runs = {
+            "01a27ca9-ec33-7e5b-b716-ed8ba1c19752",
+            "01a27cad-c203-7bb5-8204-08d673dca14c",
+        }
+        historical_pr_run = "01a27ca1-52e2-7efd-b61f-48c855edd9f7"
+        if not expected_main_runs.issubset(default_run_ids):
+            raise AssertionError(
+                f"Default history missing expected main runs {expected_main_runs}: "
+                f"{default_run_ids}"
+            )
+        if pr_run_uuids & default_run_ids or historical_pr_run in default_run_ids:
+            raise AssertionError(
+                f"Default history leaked pull request run(s) into {default_run_ids}"
+            )
+        if not pr_run_uuids.issubset(opt_in_run_ids):
+            raise AssertionError(
+                f"Include-PR history missing current PR run {pr_run_uuids}: {opt_in_run_ids}"
+            )
+        if not default_run_ids.issubset(opt_in_run_ids):
+            raise AssertionError(
+                f"Include-PR history missing default-branch runs {default_run_ids}: "
+                f"{opt_in_run_ids}"
+            )
+
         html_text = _render_index_html(
             mode_label="Hosted GitHub Actions",
             note=(
                 f"Loaded from {repo} workflow history-regression.yml "
-                f"(PR head {head_sha[:7]}, workflow run {pr_run.get('id')})."
+                f"(PR head {head_sha[:7]}, workflow run {pr_workflow_run_id})."
             ),
-            sections=[("Default history load", default_index, listed_default)],
+            sections=[
+                ("Default history load", default_index, listed_default),
+                ("Include-PR history load", opt_in_index, listed_opt_in),
+            ],
         )
         (REPORTS_DIR / "index.html").write_text(html_text, encoding="utf-8")
         return
 
     _assemble(FIXTURE_STORE, REPORTS_DIR / "default")
-    fixture_index = json.loads((REPORTS_DIR / "default/index.json").read_text(encoding="utf-8"))
+    _assemble(FIXTURE_STORE, REPORTS_DIR / "include-pr")
+    fixture_default_index = json.loads(
+        (REPORTS_DIR / "default/index.json").read_text(encoding="utf-8")
+    )
+    fixture_opt_in_index = json.loads(
+        (REPORTS_DIR / "include-pr/index.json").read_text(encoding="utf-8")
+    )
     html_text = _render_index_html(
         mode_label="Offline fixture demo",
         note="Demo data assembled from local fixtures/local without GitHub Actions API calls.",
-        sections=[("Default offline fixture", fixture_index, None)],
+        sections=[
+            ("Default offline fixture", fixture_default_index, None),
+            ("Include-PR offline fixture", fixture_opt_in_index, None),
+        ],
     )
     (REPORTS_DIR / "index.html").write_text(html_text, encoding="utf-8")
 

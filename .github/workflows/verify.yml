@@ -103,8 +103,10 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - run: task setup
       - name: List and load uploaded fixture artifact from workflow history via CLI
+        if: github.event_name != 'merge_group'
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           # github.workflow_ref is owner/repo/.github/workflows/<file>@<ref>.
           # Inside a called workflow it names the caller (release.yml on a push to main).
           WORKFLOW_REF: ${{ github.workflow_ref }}
@@ -112,12 +114,16 @@ jobs:
           WORKFLOW_FILE="${WORKFLOW_REF%%@*}"
           WORKFLOW_FILE="${WORKFLOW_FILE##*/}"
           : "${WORKFLOW_FILE:?WORKFLOW_FILE is empty}"
+          PR_FLAG=()
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            PR_FLAG=(--include-pull-requests)
+          fi
           test "${{ needs.verify.outputs.artifact-name }}" = "livingproof-results-0193a8f0-0000-7000-8000-000000000001-r1"
           # The broad prefix lists both the new run-UUID name and the legacy-style name.
-          BROAD="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix livingproof-results- --json)"
+          BROAD="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions list "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix livingproof-results- ${PR_FLAG[@]+"${PR_FLAG[@]}"} --json)"
           printf '%s' "$BROAD" | grep -F "${{ needs.verify.outputs.artifact-name }}"
           printf '%s' "$BROAD" | grep -F "${{ needs.verify.outputs.legacy-artifact-name }}"
-          INDEX_PATH="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix "${{ needs.verify.outputs.artifact-name }}" --output "${{ runner.temp }}/loaded-fixture-results")"
+          INDEX_PATH="$(uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}" --workflow "$WORKFLOW_FILE" --prefix "${{ needs.verify.outputs.artifact-name }}" ${PR_FLAG[@]+"${PR_FLAG[@]}"} --output "${{ runner.temp }}/loaded-fixture-results")"
           test "$INDEX_PATH" = "${{ runner.temp }}/loaded-fixture-results/index.json"
           test -f "$INDEX_PATH"
           test -f "${{ runner.temp }}/loaded-fixture-results/runs/0193a8f0-0000-7000-8000-000000000001/run.json"
