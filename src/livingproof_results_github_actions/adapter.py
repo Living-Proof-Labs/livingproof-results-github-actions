@@ -34,6 +34,8 @@ from livingproof_results import (
 # The uploader never allocates revisions: every archive this adapter publishes is the
 # run's initial accepted snapshot, r1. The name is a discovery hint, not the source of truth.
 ARTIFACT_NAME_PREFIX = "livingproof-results-"
+# The index.json descriptor's source kind for runs gathered from GitHub Actions artifacts.
+SOURCE_KIND = "github-actions-artifacts"
 INITIAL_REVISION = 1
 
 REPO_PATTERN = re.compile(r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)")
@@ -262,10 +264,12 @@ def _collect_workflow_artifacts(
     include_expired: bool = False,
     include_pull_requests: bool = False,
     max_items: int | None = None,
+    default_branch: str | None = None,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     fetch = json_fetcher or _github_get_json
-    default_branch = resolve_default_branch(owner, repo, token, json_fetcher=fetch)
+    if default_branch is None:
+        default_branch = resolve_default_branch(owner, repo, token, json_fetcher=fetch)
     workflow_id = resolve_workflow_id(owner, repo, workflow, token, json_fetcher=fetch)
 
     filtered: list[dict[str, Any]] = []
@@ -653,8 +657,9 @@ def load_artifact(
     owner, repo, artifact_id = parse_run_ref(run_ref)
     archive_bytes = (fetcher or download_artifact_zip)(owner, repo, artifact_id, token)
     stored = materialize_results_zip(archive_bytes, output_dir)
+    source = {"kind": SOURCE_KIND, "location": f"{owner}/{repo}"}
     return {
-        "index": str(rebuild_index(output_dir)),
+        "index": str(rebuild_index(output_dir, source=source)),
         "runs": [folder.name for folder in stored],
         "manifests": {folder.name: str(folder / "run.json") for folder in stored},
     }
@@ -673,9 +678,18 @@ def load_workflow_artifact(
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
     zip_fetcher: Callable[[str, str, str, str], bytes] | None = None,
 ) -> dict[str, Any]:
-    """Load up to ``limit`` matching artifacts from historical runs of ``workflow``."""
+    """Load the newest ``limit`` matching artifacts from historical runs of ``workflow``.
+
+    The loader asks for ``limit + 1`` artifacts. When that extra, older artifact exists,
+    it is saved too, so ``index.json`` (written with ``limit=`` and the repository and
+    branch as ``source``) lists the newest ``limit`` runs and says ``more_available: true``
+    because a run past the limit really exists in the folder. The returned ``runs`` and
+    ``manifests`` name only the runs the index lists.
+    """
     if limit < 1:
         raise ValueError("limit must be at least 1.")
+    fetch = json_fetcher or _github_get_json
+    default_branch = resolve_default_branch(owner, repo, token, json_fetcher=fetch)
     items = _collect_workflow_artifacts(
         owner,
         repo,
@@ -683,8 +697,9 @@ def load_workflow_artifact(
         token,
         name_prefix=name_prefix,
         include_pull_requests=include_pull_requests,
-        max_items=limit,
-        json_fetcher=json_fetcher,
+        max_items=limit + 1,
+        default_branch=default_branch,
+        json_fetcher=fetch,
     )
     if not items:
         if not include_pull_requests:
@@ -695,6 +710,9 @@ def load_workflow_artifact(
         raise FileNotFoundError(
             f"No active artifacts found for workflow {workflow!r} in {owner}/{repo}."
         )
+    source = {"kind": SOURCE_KIND, "location": f"{owner}/{repo}"}
+    if not include_pull_requests:
+        source["ref"] = default_branch
     fetcher = zip_fetcher or download_artifact_zip
     stored_runs: list[str] = []
     seen_runs: set[str] = set()
@@ -710,10 +728,15 @@ def load_workflow_artifact(
         rebuild_index(stage_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         shutil.copytree(stage_dir, output_dir, dirs_exist_ok=True)
+    index_file = rebuild_index(output_dir, limit=limit, source=source)
+    index = json.loads(index_file.read_text(encoding="utf-8"))
+    listed = {entry["id"] for entry in index["runs"]}
+    runs = [run_id for run_id in stored_runs if run_id in listed]
     return {
-        "index": str(rebuild_index(output_dir)),
-        "runs": stored_runs,
-        "manifests": {
-            run_id: str(output_dir / "runs" / run_id / "run.json") for run_id in stored_runs
-        },
+        "index": str(index_file),
+        "runs": runs,
+        "manifests": {run_id: str(output_dir / "runs" / run_id / "run.json") for run_id in runs},
+        "limit": index["limit"],
+        "more_available": index["more_available"],
+        "source": index["source"],
     }

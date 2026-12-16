@@ -193,7 +193,10 @@ def stage_command(
     type=click.IntRange(min=1),
     default=1,
     show_default=True,
-    help="Maximum number of recent workflow artifacts to load when --workflow is set.",
+    help=(
+        "Maximum number of recent workflow artifacts to list in index.json when --workflow "
+        "is set. One more is fetched to record whether older runs exist."
+    ),
 )
 @click.option(
     "--include-pull-requests",
