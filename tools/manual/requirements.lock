@@ -33,9 +33,9 @@ livingproof-reporter==5.2.3 \
     --hash=sha256:172d9b50509d82eb00f252b6ad11b315680ba8868eb6d161e7c8a2ad83be9eed \
     --hash=sha256:671eb80ae82b0955c1939c86bc289df6cdd905e70c31e70baa8b5b7b8c040a34
     # via -r tools/manual/requirements.in
-livingproof-results==4.3.2 \
-    --hash=sha256:65c157a7f7218e3421456622bb2f53b03d7e5ef813f5922b02913d31af1d660a \
-    --hash=sha256:8756a561438da7ccba2af00793ac1f363383e5db54fd75ce42346cd7e6a42d5f
+livingproof-results==4.4.0 \
+    --hash=sha256:358d8d85549212347f95012cd27059dd0d5f3264755870e9d792d32bfc6f3c8d \
+    --hash=sha256:48388fb8dad564f27055105ad249d295b03c613ca42c59c6246e2861dbe63c25
     # via livingproof-reporter
 markdown==3.11.4 \
     --hash=sha256:2e30b19cead1968f391206e184ca67dfe6805c2eb8f383fb07b4dc90f8288075 \
