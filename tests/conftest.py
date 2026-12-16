@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import json
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -47,6 +48,20 @@ def snapshot(root: Path) -> dict[str, bytes | None]:
         path.relative_to(root).as_posix(): path.read_bytes() if path.is_file() else None
         for path in sorted(root.rglob("*"))
     }
+
+
+def assert_same_results(actual: Path, expected: Path) -> None:
+    """Assert two results folders hold the same runs and list the same index runs.
+
+    ``index.json`` is compared by its ``runs`` only: its descriptor (``producer``,
+    ``generated_at``, ``source``, ``limit``) describes each write, not the runs.
+    """
+    actual_files = snapshot(actual)
+    expected_files = snapshot(expected)
+    actual_index = json.loads(actual_files.pop("index.json"))
+    expected_index = json.loads(expected_files.pop("index.json"))
+    assert actual_files == expected_files
+    assert actual_index["runs"] == expected_index["runs"]
 
 
 @pytest.fixture

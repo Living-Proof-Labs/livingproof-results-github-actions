@@ -7,7 +7,7 @@ import pytest
 from click.testing import CliRunner
 from livingproof_results import StoreUnavailableError, save_run
 
-from conftest import FIXTURE_RUN_ID, FIXTURE_STORE, make_run, snapshot
+from conftest import FIXTURE_RUN_ID, FIXTURE_STORE, assert_same_results, make_run, snapshot
 from livingproof_results_github_actions import adapter
 from livingproof_results_github_actions.cli import results_github_actions
 
@@ -40,7 +40,7 @@ def test_load_materializes_results_folder_and_returns_index_path(
     assert res.exit_code == 0, res.output
     assert secret not in res.output
     assert Path(res.output.strip()) == out_dir / "index.json"
-    assert snapshot(out_dir) == snapshot(FIXTURE_STORE)
+    assert_same_results(out_dir, FIXTURE_STORE)
 
     json_dir = tmp_path / "json-results"
     json_res = runner.invoke(

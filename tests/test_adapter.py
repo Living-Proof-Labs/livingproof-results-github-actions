@@ -17,6 +17,7 @@ from conftest import (
     FIXTURE_RUN_ID,
     FIXTURE_STORE,
     ROOT,
+    assert_same_results,
     make_run,
     snapshot,
     zip_tree,
@@ -77,7 +78,7 @@ def test_adapter_uses_only_the_public_results_api():
 def test_stage_then_load_roundtrips_golden_run_byte_for_byte_and_verifies(tmp_path):
     stage_dir = tmp_path / "stage"
     adapter.stage_results(FIXTURE_STORE, stage_dir)
-    assert snapshot(stage_dir) == snapshot(FIXTURE_STORE)
+    assert_same_results(stage_dir, FIXTURE_STORE)
 
     out_dir = tmp_path / "out"
     result = adapter.load_artifact(
@@ -91,7 +92,7 @@ def test_stage_then_load_roundtrips_golden_run_byte_for_byte_and_verifies(tmp_pa
     assert result["manifests"] == {
         FIXTURE_RUN_ID: str(out_dir / "runs" / FIXTURE_RUN_ID / "run.json")
     }
-    assert snapshot(out_dir) == snapshot(FIXTURE_STORE)
+    assert_same_results(out_dir, FIXTURE_STORE)
 
     from click.testing import CliRunner
 
@@ -692,6 +693,7 @@ def test_list_and_load_workflow_artifacts(tmp_path, fixture_archive):
     assert page.items[0]["workflow_run_id"] == 2002
 
     out_dir = tmp_path / "wf-out"
+    older_archive = _make_run_archive(tmp_path / "a501", "0193a8f0-0000-7000-8000-000000000000")
     loaded = adapter.load_workflow_artifact(
         "Living-Proof-Labs",
         "demo",
@@ -700,12 +702,14 @@ def test_list_and_load_workflow_artifacts(tmp_path, fixture_archive):
         "tok",
         name_prefix="fixture-results-",
         json_fetcher=fake_json_fetch,
-        zip_fetcher=lambda o, r, aid, _t: (
-            zip_bytes if (o, r, aid) == ("Living-Proof-Labs", "demo", "502") else b""
-        ),
+        zip_fetcher=lambda o, r, aid, _t: {
+            ("Living-Proof-Labs", "demo", "502"): zip_bytes,
+            ("Living-Proof-Labs", "demo", "501"): older_archive,
+        }[(o, r, aid)],
     )
     assert loaded["runs"] == [FIXTURE_RUN_ID]
     assert loaded["index"] == str(out_dir / "index.json")
+    assert (loaded["limit"], loaded["more_available"]) == (1, True)
 
 
 def test_a_bad_run_later_in_the_archive_stops_the_earlier_runs_being_saved(tmp_path):
@@ -868,7 +872,7 @@ def test_listing_handles_new_run_uuid_names_and_pre_existing_names_together(
             f"o/r#{artifact_id}", out, "tok", fetcher=lambda *_args: fixture_archive
         )
         assert loaded["runs"] == [FIXTURE_RUN_ID]
-        assert snapshot(out) == snapshot(FIXTURE_STORE)
+        assert_same_results(out, FIXTURE_STORE)
 
     # A prefix load picks the run's archive and materializes the unchanged folder.
     out = tmp_path / "by-prefix"
@@ -1344,6 +1348,7 @@ def test_workflow_history_filters_across_multiple_run_pages_without_pr_crowding(
     requested_artifact_runs: list[str] = []
     main_run_id = "0194f0f0-0000-7000-8000-000000000021"
     main_archive = _make_run_archive(tmp_path / "m4900", main_run_id)
+    older_archive = _make_run_archive(tmp_path / "m4899", "0194f0f0-0000-7000-8000-000000000020")
 
     def fake_json_fetch(url: str, _token: str) -> dict:
         if url.endswith("/repos/Living-Proof-Labs/demo"):
@@ -1387,9 +1392,10 @@ def test_workflow_history_filters_across_multiple_run_pages_without_pr_crowding(
         "tok",
         limit=1,
         json_fetcher=fake_json_fetch,
-        zip_fetcher=lambda _o, _r, aid, _t: main_archive if aid == "7490" else b"",
+        zip_fetcher=lambda _o, _r, aid, _t: {"7490": main_archive, "7489": older_archive}[aid],
     )
     assert loaded["runs"] == [main_run_id]
+    assert loaded["more_available"] is True
 
 
 def test_load_workflow_artifact_only_pr_runs_raises_actionable_error_and_direct_id_unchanged(
@@ -1460,6 +1466,7 @@ def test_resolve_default_branch_requires_non_empty_string():
 def test_load_workflow_artifact_stops_scanning_once_limit_is_met(tmp_path):
     first_id = "0194f0f0-0000-7000-8000-000000000041"
     first_archive = _make_run_archive(tmp_path / "r200", first_id)
+    second_archive = _make_run_archive(tmp_path / "r199", "0194f0f0-0000-7000-8000-000000000040")
     fetched_run_artifacts: list[str] = []
 
     def fake_json_fetch(url: str, _token: str) -> dict:
@@ -1484,7 +1491,9 @@ def test_load_workflow_artifact_stops_scanning_once_limit_is_met(tmp_path):
         fetched_run_artifacts.append(url)
         if "/actions/runs/200/artifacts?" in url:
             return {"artifacts": [{"id": 800, "name": "livingproof-results-200", "expired": False}]}
-        raise AssertionError(f"load_workflow_artifact scanned extra run artifacts: {url}")
+        if "/actions/runs/199/artifacts?" in url:
+            return {"artifacts": [{"id": 799, "name": "livingproof-results-199", "expired": False}]}
+        raise AssertionError(f"load_workflow_artifact scanned past limit + 1: {url}")
 
     loaded = adapter.load_workflow_artifact(
         "Living-Proof-Labs",
@@ -1494,7 +1503,8 @@ def test_load_workflow_artifact_stops_scanning_once_limit_is_met(tmp_path):
         "tok",
         limit=1,
         json_fetcher=fake_json_fetch,
-        zip_fetcher=lambda _o, _r, aid, _t: first_archive if aid == "800" else b"",
+        zip_fetcher=lambda _o, _r, aid, _t: {"800": first_archive, "799": second_archive}[aid],
     )
     assert loaded["runs"] == [first_id]
-    assert len(fetched_run_artifacts) == 1
+    assert loaded["more_available"] is True
+    assert len(fetched_run_artifacts) == 2
