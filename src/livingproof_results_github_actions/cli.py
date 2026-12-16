@@ -29,7 +29,11 @@ def results_github_actions() -> None:
     default=None,
     help="Workflow name, filename (e.g. verify.yml), or ID to list historical run artifacts from.",
 )
-@click.option("--prefix", default=None, help="Filter artifacts by name prefix.")
+@click.option(
+    "--prefix",
+    default=None,
+    help="Filter artifacts by name prefix, across every page of the GitHub listing.",
+)
 @click.option("--include-expired", is_flag=True, help="Include expired artifacts.")
 @click.option(
     "--include-pull-requests",
