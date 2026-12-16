@@ -1,2 +1,3 @@
 zensical==0.1.5
 pytest==8.4.2
+livingproof-reporter==5.2.3

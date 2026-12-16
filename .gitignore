@@ -7,3 +7,4 @@ artifacts/
 dist/
 *.egg-info/
 .venv-docs/
+docs/reports/
