@@ -86,6 +86,27 @@ def _run_cli(*args: str, env: dict[str, str] | None = None) -> str:
     return proc.stdout
 
 
+def _run_cli_capture(
+    *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "uv",
+            "run",
+            "--locked",
+            "--no-sync",
+            "--no-python-downloads",
+            "livingproof-results-github-actions",
+            *args,
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def _assemble(results_dir: Path, output_dir: Path) -> None:
     subprocess.run(
         [
@@ -105,12 +126,11 @@ def _render_index_html(
     *,
     mode_label: str,
     note: str,
-    sections: list[tuple[str, dict[str, Any], list[dict[str, Any]] | None]],
+    sections: list[tuple[str, str, dict[str, Any], list[dict[str, Any]] | None, str | None]],
 ) -> str:
     blocks: list[str] = []
-    for title, index_data, listed_items in sections:
+    for title, slug, index_data, listed_items, detail_note in sections:
         runs = index_data.get("runs", [])
-        slug = "default" if title.startswith("Default") else "include-pr"
         run_rows = []
         for entry in runs:
             rid = html.escape(str(entry.get("id", "")))
@@ -122,6 +142,7 @@ def _render_index_html(
                 f"<td>{verdict}</td><td>{started}</td></tr>"
             )
         rows_html = "\n".join(run_rows) if run_rows else '      <tr><td colspan="4">None</td></tr>'
+        note_html = f'    <p class="meta">{html.escape(detail_note)}</p>\n' if detail_note else ""
         list_html = ""
         if listed_items is not None:
             meta_rows = []
@@ -144,7 +165,7 @@ def _render_index_html(
         blocks.append(
             f"""  <section>
     <h2>{html.escape(title)} ({len(runs)} run(s))</h2>
-    <p>
+{note_html}    <p>
       <a href="{slug}/index.html">Open static viewer</a> ·
       <a href="{slug}/index.json">Open index.json</a>
     </p>
@@ -247,6 +268,23 @@ def main() -> None:
         )["items"]
 
         pr_workflow_run_id = pr_run.get("id")
+        rev_prefix = f"revision-regression-{pr_workflow_run_id}-"
+        listed_revisions = json.loads(
+            _run_cli(
+                "list",
+                repo,
+                "--workflow",
+                "history-regression.yml",
+                "--prefix",
+                rev_prefix,
+                "--limit",
+                "10",
+                "--include-pull-requests",
+                "--json",
+                env=env,
+            )
+        )["items"]
+
         if not listed_default:
             raise AssertionError("Expected default-branch runs in default workflow listing")
         expected_limit2 = listed_default[: min(2, len(listed_default))]
@@ -324,9 +362,52 @@ def main() -> None:
             )
             _assemble(opt_in_results, REPORTS_DIR / "include-pr")
 
+            revisions_limit3 = _run_cli_capture(
+                "load",
+                repo,
+                "--workflow",
+                "history-regression.yml",
+                "--prefix",
+                rev_prefix,
+                "--limit",
+                "3",
+                "--include-pull-requests",
+                "--output",
+                str(tmp_path / "revisions-limit3"),
+                env=env,
+            )
+            revisions_limit2 = _run_cli_capture(
+                "load",
+                repo,
+                "--workflow",
+                "history-regression.yml",
+                "--prefix",
+                rev_prefix,
+                "--limit",
+                "2",
+                "--include-pull-requests",
+                "--output",
+                str(tmp_path / "revisions-limit2"),
+                env=env,
+            )
+            if revisions_limit2.returncode == 0 and revisions_limit3.returncode == 0:
+                _assemble(tmp_path / "revisions-limit2", REPORTS_DIR / "revisions")
+                rev_detail_note = "Loaded A-r2 and B-r1 cleanly with --limit 2."
+            else:
+                _assemble(FIXTURE_STORE, REPORTS_DIR / "revisions")
+                rev_detail_note = (
+                    "Reproduced failure before fix — "
+                    f"limit=3 exit={revisions_limit3.returncode} ({revisions_limit3.stderr.strip()}); "
+                    f"limit=2 exit={revisions_limit2.returncode} ({revisions_limit2.stderr.strip()}). "
+                    "Static viewer below shows offline fixture fallback until fix commit lands."
+                )
+
         default_index = json.loads((REPORTS_DIR / "default/index.json").read_text(encoding="utf-8"))
         opt_in_index = json.loads(
             (REPORTS_DIR / "include-pr/index.json").read_text(encoding="utf-8")
+        )
+        revisions_index = json.loads(
+            (REPORTS_DIR / "revisions/index.json").read_text(encoding="utf-8")
         )
         default_run_ids = {entry["id"] for entry in default_index.get("runs", [])}
         opt_in_run_ids = {entry["id"] for entry in opt_in_index.get("runs", [])}
@@ -370,8 +451,15 @@ def main() -> None:
                 f"(PR head {head_sha[:7]}, workflow run {pr_workflow_run_id})."
             ),
             sections=[
-                ("Default history load", default_index, listed_default),
-                ("Include-PR history load", opt_in_index, listed_opt_in),
+                ("Default history load", "default", default_index, listed_default, None),
+                ("Include-PR history load", "include-pr", opt_in_index, listed_opt_in, None),
+                (
+                    "Revision history load (A-r1, B-r1, Verifier A-r2)",
+                    "revisions",
+                    revisions_index,
+                    listed_revisions,
+                    rev_detail_note,
+                ),
             ],
         )
         (REPORTS_DIR / "index.html").write_text(html_text, encoding="utf-8")
@@ -379,18 +467,23 @@ def main() -> None:
 
     _assemble(FIXTURE_STORE, REPORTS_DIR / "default")
     _assemble(FIXTURE_STORE, REPORTS_DIR / "include-pr")
+    _assemble(FIXTURE_STORE, REPORTS_DIR / "revisions")
     fixture_default_index = json.loads(
         (REPORTS_DIR / "default/index.json").read_text(encoding="utf-8")
     )
     fixture_opt_in_index = json.loads(
         (REPORTS_DIR / "include-pr/index.json").read_text(encoding="utf-8")
     )
+    fixture_revisions_index = json.loads(
+        (REPORTS_DIR / "revisions/index.json").read_text(encoding="utf-8")
+    )
     html_text = _render_index_html(
         mode_label="Offline fixture demo",
         note="Demo data assembled from local fixtures/local without GitHub Actions API calls.",
         sections=[
-            ("Default offline fixture", fixture_default_index, None),
-            ("Include-PR offline fixture", fixture_opt_in_index, None),
+            ("Default offline fixture", "default", fixture_default_index, None, None),
+            ("Include-PR offline fixture", "include-pr", fixture_opt_in_index, None, None),
+            ("Revision history offline fixture", "revisions", fixture_revisions_index, None, None),
         ],
     )
     (REPORTS_DIR / "index.html").write_text(html_text, encoding="utf-8")

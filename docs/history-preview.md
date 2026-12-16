@@ -12,3 +12,5 @@ In release and local offline builds, it shows demo data from `fixtures/local`.
 - [Inspect default `index.json`](reports/default/index.json)
 - [Open opt-in pull request history viewer](reports/include-pr/index.html)
 - [Inspect opt-in pull request `index.json`](reports/include-pr/index.json)
+- [Open revision-deduplicated history viewer](reports/revisions/index.html)
+- [Inspect revision-deduplicated `index.json`](reports/revisions/index.json)

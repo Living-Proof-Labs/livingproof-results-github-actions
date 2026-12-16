@@ -8,8 +8,11 @@ from urllib.error import HTTPError, URLError
 import pytest
 from livingproof_results import (
     MAX_PAGE_LIMIT,
+    SnapshotConflictError,
     StoreUnavailableError,
+    assert_conforms,
     list_runs,
+    save_run,
 )
 from livingproof_results.cli import results as results_cli
 
@@ -1508,3 +1511,463 @@ def test_load_workflow_artifact_stops_scanning_once_limit_is_met(tmp_path):
     assert loaded["runs"] == [first_id]
     assert loaded["more_available"] is True
     assert len(fetched_run_artifacts) == 2
+
+
+def _make_revision_archive(
+    base_dir: Path,
+    run_id: str,
+    *,
+    revision: int | None = None,
+    payload: bytes = b"evidence",
+    extra_evaluator: tuple[str, str] | None = None,
+) -> bytes:
+    """Build a verified Results zip for ``run_id`` at an optional ``revision``."""
+    from livingproof_results import RunWriter, verify_run
+
+    run_dir = base_dir / "src"
+    run_dir.parent.mkdir(parents=True, exist_ok=True)
+    evidence = base_dir / "evidence.bin"
+    evidence.write_bytes(payload)
+    writer = RunWriter(run_dir, run_id=run_id)
+    writer.add_file(
+        evidence,
+        "file",
+        title="Evidence",
+        description="Evidence bytes for revision history tests.",
+        dest="media/evidence.bin",
+    )
+    writer.add_evaluator("demo", title="Demo", version="1.0.0", verdict="PASS")
+    if extra_evaluator is not None:
+        eval_id, eval_payload = extra_evaluator
+        eval_result = base_dir / f"{eval_id}.json"
+        eval_result.write_text(
+            json.dumps({"verdict": "PASS", "note": eval_payload}), encoding="utf-8"
+        )
+        writer.add_file(
+            eval_result,
+            "evaluator-result",
+            title="Late review result",
+            description="Recorded evaluator result in successor revision.",
+            producer=eval_id,
+            dest=f"evaluators/{eval_id}/result.json",
+        )
+        writer.add_evaluator(
+            eval_id,
+            title=f"{eval_id} title",
+            version="1.0.0",
+            verdict="PASS",
+        )
+    writer.finish(trial="demo-trial", verdict="PASS", started_at="2026-12-07T06:00:00Z")
+    if revision is not None:
+        manifest_path = run_dir / "run.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["revision"] = revision
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    verify_run(run_dir)
+    store = base_dir / "store"
+    save_run(store, run_dir)
+    return zip_tree(store)
+
+
+def _revision_workflow_fetch(runs_with_artifacts: list[tuple[int, list[dict]]]):
+    artifacts_by_run = dict(runs_with_artifacts)
+
+    def fake_json_fetch(url: str, _token: str) -> dict:
+        if url.endswith("/repos/Living-Proof-Labs/demo"):
+            return {"default_branch": "main"}
+        if "/actions/workflows?" in url:
+            return {
+                "workflows": [{"id": 101, "name": "Verify", "path": ".github/workflows/verify.yml"}]
+            }
+        if "/actions/workflows/101/runs?" in url:
+            return {
+                "workflow_runs": [
+                    {"id": run_id, "event": "push", "head_branch": "main"}
+                    for run_id, _ in runs_with_artifacts
+                ]
+            }
+        for run_id, artifacts in artifacts_by_run.items():
+            if f"/actions/runs/{run_id}/artifacts?" in url:
+                return {"artifacts": artifacts}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    return fake_json_fetch
+
+
+@pytest.mark.parametrize("limit", [3, 2])
+def test_load_workflow_artifact_selects_latest_revision_for_three_candidates_and_keeps_distinct_runs(
+    tmp_path, limit
+):
+    run_a = "0194f0f0-0000-7000-8000-000000000001"
+    run_b = "0194f0f0-0000-7000-8000-000000000002"
+    a_r1 = _make_revision_archive(tmp_path / "a1", run_a, payload=b"run-a")
+    b_r1 = _make_revision_archive(tmp_path / "b1", run_b, payload=b"run-b")
+    a_r2 = _make_revision_archive(
+        tmp_path / "a2",
+        run_a,
+        revision=2,
+        payload=b"run-a",
+        extra_evaluator=("late-review", "accepted"),
+    )
+
+    fetch = _revision_workflow_fetch(
+        [
+            (30, [{"id": 300, "name": f"livingproof-results-{run_a}-r2", "expired": False}]),
+            (20, [{"id": 200, "name": f"livingproof-results-{run_b}-r1", "expired": False}]),
+            (10, [{"id": 100, "name": f"livingproof-results-{run_a}-r1", "expired": False}]),
+        ]
+    )
+    archives = {"300": a_r2, "200": b_r1, "100": a_r1}
+    out = tmp_path / f"out-{limit}"
+    loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        out,
+        "tok",
+        limit=limit,
+        json_fetcher=fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert loaded["runs"] == [run_a, run_b]
+    assert loaded["more_available"] is False
+    index = json.loads((out / "index.json").read_text(encoding="utf-8"))
+    assert [entry["id"] for entry in index["runs"]] == [run_a, run_b]
+    assert [entry["manifest"] for entry in index["runs"]] == [
+        f"runs/{run_a}/run.json",
+        f"runs/{run_b}/run.json",
+    ]
+    a_manifest = json.loads((out / "runs" / run_a / "run.json").read_text(encoding="utf-8"))
+    b_manifest = json.loads((out / "runs" / run_b / "run.json").read_text(encoding="utf-8"))
+    assert a_manifest["revision"] == 2
+    assert [ev["id"] for ev in a_manifest["evaluators"]] == ["demo", "late-review"]
+    assert b_manifest.get("revision", 1) == 1
+    assert_conforms(out)
+
+
+def test_load_workflow_artifact_limit_two_does_not_drop_b_when_revisions_precede_it(tmp_path):
+    run_a = "0194f0f0-0000-7000-8000-000000000001"
+    run_b = "0194f0f0-0000-7000-8000-000000000002"
+    a_r1 = _make_revision_archive(tmp_path / "a1", run_a, payload=b"run-a")
+    a_r2 = _make_revision_archive(
+        tmp_path / "a2",
+        run_a,
+        revision=2,
+        payload=b"run-a",
+        extra_evaluator=("late-review-1", "r2"),
+    )
+    a_r3 = _make_revision_archive(
+        tmp_path / "a3",
+        run_a,
+        revision=3,
+        payload=b"run-a",
+        extra_evaluator=("late-review-2", "r3"),
+    )
+    b_r1 = _make_revision_archive(tmp_path / "b1", run_b, payload=b"run-b")
+
+    # Even when multiple revisions of A appear ahead of B, limit=2 keeps A-r3 and B-r1.
+    fetch_four = _revision_workflow_fetch(
+        [
+            (40, [{"id": 400, "name": f"livingproof-results-{run_a}-r3", "expired": False}]),
+            (30, [{"id": 300, "name": f"livingproof-results-{run_a}-r2", "expired": False}]),
+            (20, [{"id": 200, "name": f"livingproof-results-{run_a}-r1", "expired": False}]),
+            (10, [{"id": 100, "name": f"livingproof-results-{run_b}-r1", "expired": False}]),
+        ]
+    )
+    archives = {"400": a_r3, "300": a_r2, "200": a_r1, "100": b_r1}
+    out_two = tmp_path / "out-two"
+    loaded_two = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        out_two,
+        "tok",
+        limit=2,
+        json_fetcher=fetch_four,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert loaded_two["runs"] == [run_a, run_b]
+    assert loaded_two["more_available"] is False
+    assert (
+        json.loads((out_two / "runs" / run_a / "run.json").read_text(encoding="utf-8"))["revision"]
+        == 3
+    )
+    assert (out_two / "runs" / run_b / "run.json").is_file()
+    assert_conforms(out_two)
+
+    # With limit=1 and [A-r2, A-r1, B-r1], A-r1 does not take B's extra distinct-run slot.
+    fetch_three = _revision_workflow_fetch(
+        [
+            (30, [{"id": 300, "name": f"livingproof-results-{run_a}-r2", "expired": False}]),
+            (20, [{"id": 200, "name": f"livingproof-results-{run_a}-r1", "expired": False}]),
+            (10, [{"id": 100, "name": f"livingproof-results-{run_b}-r1", "expired": False}]),
+        ]
+    )
+    out_one = tmp_path / "out-one"
+    loaded_one = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        out_one,
+        "tok",
+        limit=1,
+        json_fetcher=fetch_three,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert loaded_one["more_available"] is True
+    assert (out_one / "runs" / run_a / "run.json").is_file()
+    assert (out_one / "runs" / run_b / "run.json").is_file()
+    assert (
+        json.loads((out_one / "runs" / run_a / "run.json").read_text(encoding="utf-8"))["revision"]
+        == 2
+    )
+    assert_conforms(out_one)
+
+
+def test_load_workflow_artifact_handles_out_of_order_revisions_and_identical_copies(tmp_path):
+    run_a = "0194f0f0-0000-7000-8000-000000000001"
+    run_b = "0194f0f0-0000-7000-8000-000000000002"
+    a_r1 = _make_revision_archive(tmp_path / "a1", run_a, payload=b"run-a")
+    b_r1 = _make_revision_archive(tmp_path / "b1", run_b, payload=b"run-b")
+    a_r2 = _make_revision_archive(
+        tmp_path / "a2",
+        run_a,
+        revision=2,
+        payload=b"run-a",
+        extra_evaluator=("late-review", "r2"),
+    )
+
+    # All three in one workflow run, plus an identical duplicate copy of A-r2.
+    fetch = _revision_workflow_fetch(
+        [
+            (
+                10,
+                [
+                    {"id": 101, "name": "custom-a-r1", "expired": False},
+                    {"id": 102, "name": "custom-b-r1", "expired": False},
+                    {"id": 103, "name": "custom-a-r2-copy1", "expired": False},
+                    {"id": 104, "name": "custom-a-r2-copy2", "expired": False},
+                ],
+            )
+        ]
+    )
+    archives = {"101": a_r1, "102": b_r1, "103": a_r2, "104": a_r2}
+    out = tmp_path / "out"
+    loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        out,
+        "tok",
+        limit=2,
+        json_fetcher=fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert set(loaded["runs"]) == {run_a, run_b}
+    assert (
+        json.loads((out / "runs" / run_a / "run.json").read_text(encoding="utf-8"))["revision"] == 2
+    )
+    assert_conforms(out)
+
+
+def test_load_workflow_artifact_rejects_mismatched_canonical_name_and_preserves_destination(
+    tmp_path,
+):
+    run_a = "0194f0f0-0000-7000-8000-000000000001"
+    run_b = "0194f0f0-0000-7000-8000-000000000002"
+    run_c = "0194f0f0-0000-7000-8000-000000000003"
+    a_r1 = _make_revision_archive(tmp_path / "a1", run_a, payload=b"run-a")
+    b_r2 = _make_revision_archive(
+        tmp_path / "b2",
+        run_b,
+        revision=2,
+        payload=b"run-b",
+        extra_evaluator=("late-review", "b"),
+    )
+
+    destination = tmp_path / "existing"
+    make_run(tmp_path / "c", b"existing-c", run_id=run_c)
+    save_run(destination, tmp_path / "c")
+    before = snapshot(destination)
+
+    # Canonical name claims A-r2, but archive holds A-r1.
+    fetch_wrong_rev = _revision_workflow_fetch(
+        [(10, [{"id": 100, "name": f"livingproof-results-{run_a}-r2", "expired": False}])]
+    )
+    with pytest.raises(ValueError, match="revision"):
+        adapter.load_workflow_artifact(
+            "Living-Proof-Labs",
+            "demo",
+            "verify.yml",
+            destination,
+            "tok",
+            limit=2,
+            json_fetcher=fetch_wrong_rev,
+            zip_fetcher=lambda *_a: a_r1,
+        )
+    assert snapshot(destination) == before
+
+    # Canonical name claims A-r2, but archive holds B-r2.
+    with pytest.raises(ValueError, match=run_a):
+        adapter.load_workflow_artifact(
+            "Living-Proof-Labs",
+            "demo",
+            "verify.yml",
+            destination,
+            "tok",
+            limit=2,
+            json_fetcher=fetch_wrong_rev,
+            zip_fetcher=lambda *_a: b_r2,
+        )
+    assert snapshot(destination) == before
+
+
+def test_load_workflow_artifact_rejects_conflicting_revision_and_preserves_destination(tmp_path):
+    run_a = "0194f0f0-0000-7000-8000-000000000001"
+    run_c = "0194f0f0-0000-7000-8000-000000000003"
+    a_r1_one = _make_revision_archive(tmp_path / "a1-one", run_a, payload=b"payload-one")
+    a_r1_two = _make_revision_archive(tmp_path / "a1-two", run_a, payload=b"payload-two")
+    a_r2 = _make_revision_archive(
+        tmp_path / "a2",
+        run_a,
+        revision=2,
+        payload=b"payload-one",
+        extra_evaluator=("late-review", "r2"),
+    )
+
+    destination = tmp_path / "existing"
+    make_run(tmp_path / "c", b"existing-c", run_id=run_c)
+    save_run(destination, tmp_path / "c")
+    before = snapshot(destination)
+
+    fetch = _revision_workflow_fetch(
+        [
+            (30, [{"id": 300, "name": f"livingproof-results-{run_a}-r2", "expired": False}]),
+            (20, [{"id": 200, "name": f"livingproof-results-{run_a}-r1", "expired": False}]),
+            (10, [{"id": 100, "name": f"livingproof-results-{run_a}-r1", "expired": False}]),
+        ]
+    )
+    archives = {"300": a_r2, "200": a_r1_one, "100": a_r1_two}
+    with pytest.raises(SnapshotConflictError, match="conflicting manifest digests"):
+        adapter.load_workflow_artifact(
+            "Living-Proof-Labs",
+            "demo",
+            "verify.yml",
+            destination,
+            "tok",
+            limit=2,
+            json_fetcher=fetch,
+            zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+        )
+    assert snapshot(destination) == before
+
+
+def test_load_workflow_artifact_keeps_store_collision_guard_on_nonempty_destination(tmp_path):
+    run_a = "0194f0f0-0000-7000-8000-000000000001"
+    run_b = "0194f0f0-0000-7000-8000-000000000002"
+    a_r2 = _make_revision_archive(
+        tmp_path / "a2",
+        run_a,
+        revision=2,
+        payload=b"run-a",
+        extra_evaluator=("late-review", "r2"),
+    )
+    b_r1 = _make_revision_archive(tmp_path / "b1", run_b, payload=b"run-b")
+
+    destination = tmp_path / "existing"
+    make_run(tmp_path / "a1-existing", b"run-a-old", run_id=run_a)
+    save_run(destination, tmp_path / "a1-existing")
+    before = snapshot(destination)
+
+    fetch = _revision_workflow_fetch(
+        [
+            (20, [{"id": 200, "name": f"livingproof-results-{run_a}-r2", "expired": False}]),
+            (10, [{"id": 100, "name": f"livingproof-results-{run_b}-r1", "expired": False}]),
+        ]
+    )
+    archives = {"200": a_r2, "100": b_r1}
+    with pytest.raises(FileExistsError, match="different run"):
+        adapter.load_workflow_artifact(
+            "Living-Proof-Labs",
+            "demo",
+            "verify.yml",
+            destination,
+            "tok",
+            limit=2,
+            json_fetcher=fetch,
+            zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+        )
+    assert snapshot(destination) == before
+
+    # Repeating a workflow load into a store that already holds the exact same snapshots succeeds.
+    fresh = tmp_path / "fresh"
+    adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        fresh,
+        "tok",
+        limit=2,
+        json_fetcher=fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    first = snapshot(fresh)
+    adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        fresh,
+        "tok",
+        limit=2,
+        json_fetcher=fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert snapshot(fresh) == first
+
+
+def test_load_artifact_exact_id_loads_exact_revision_and_keeps_collision_guard(tmp_path):
+    run_a = "0194f0f0-0000-7000-8000-000000000001"
+    a_r1 = _make_revision_archive(tmp_path / "a1", run_a, payload=b"run-a")
+    a_r2 = _make_revision_archive(
+        tmp_path / "a2",
+        run_a,
+        revision=2,
+        payload=b"run-a",
+        extra_evaluator=("late-review", "r2"),
+    )
+
+    out_r1 = tmp_path / "direct-r1"
+    adapter.load_artifact(
+        "Living-Proof-Labs/demo#101",
+        out_r1,
+        "tok",
+        fetcher=lambda *_a: a_r1,
+    )
+    assert (
+        json.loads((out_r1 / "runs" / run_a / "run.json").read_text(encoding="utf-8")).get(
+            "revision", 1
+        )
+        == 1
+    )
+
+    out_r2 = tmp_path / "direct-r2"
+    adapter.load_artifact(
+        "Living-Proof-Labs/demo#102",
+        out_r2,
+        "tok",
+        fetcher=lambda *_a: a_r2,
+    )
+    assert (
+        json.loads((out_r2 / "runs" / run_a / "run.json").read_text(encoding="utf-8"))["revision"]
+        == 2
+    )
+
+    before_r1 = snapshot(out_r1)
+    with pytest.raises(FileExistsError, match="different run"):
+        adapter.load_artifact(
+            "Living-Proof-Labs/demo#102",
+            out_r1,
+            "tok",
+            fetcher=lambda *_a: a_r2,
+        )
+    assert snapshot(out_r1) == before_r1
