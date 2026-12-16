@@ -634,6 +634,8 @@ def test_list_and_load_workflow_artifacts(tmp_path, fixture_archive):
     zip_bytes = fixture_archive
 
     def fake_json_fetch(url, _token):
+        if url.endswith("/repos/Living-Proof-Labs/demo"):
+            return {"default_branch": "main"}
         if "/actions/workflows?" in url:
             return {
                 "workflows": [
@@ -643,8 +645,20 @@ def test_list_and_load_workflow_artifacts(tmp_path, fixture_archive):
         if "/actions/workflows/101/runs?" in url:
             return {
                 "workflow_runs": [
-                    {"id": 2002, "run_number": 12, "head_branch": "main", "head_sha": "abc"},
-                    {"id": 2001, "run_number": 11, "head_branch": "main", "head_sha": "def"},
+                    {
+                        "id": 2002,
+                        "run_number": 12,
+                        "event": "push",
+                        "head_branch": "main",
+                        "head_sha": "abc",
+                    },
+                    {
+                        "id": 2001,
+                        "run_number": 11,
+                        "event": "push",
+                        "head_branch": "main",
+                        "head_sha": "def",
+                    },
                 ]
             }
         if "/actions/runs/2002/artifacts?" in url:
@@ -787,12 +801,19 @@ def test_stage_for_upload_refuses_an_unnameable_batch_before_staging_anything(tm
 
 def _name_fixture_fetch(artifacts_by_run):
     def fetch(url, _token):
+        if url.endswith("/repos/o/r"):
+            return {"default_branch": "main"}
         if "/actions/workflows?" in url:
             return {
                 "workflows": [{"id": 101, "name": "Verify", "path": ".github/workflows/verify.yml"}]
             }
         if "/actions/workflows/101/runs?" in url:
-            return {"workflow_runs": [{"id": run_id} for run_id in artifacts_by_run]}
+            return {
+                "workflow_runs": [
+                    {"id": run_id, "event": "push", "head_branch": "main"}
+                    for run_id in artifacts_by_run
+                ]
+            }
         for run_id, artifacts in artifacts_by_run.items():
             if f"/actions/runs/{run_id}/artifacts?" in url:
                 return {"artifacts": artifacts}
@@ -1001,11 +1022,13 @@ def test_load_workflow_artifact_limit_two_distinct_runs(tmp_path, fixture_archiv
     second_archive = buf.getvalue()
 
     def fake_json_fetcher(url: str, token: str) -> dict:
+        if url.endswith("/repos/Living-Proof-Labs/livingproof-results-github-actions"):
+            return {"default_branch": "main"}
         if "/actions/workflows/7/runs" in url:
             return {
                 "workflow_runs": [
-                    {"id": 10, "head_branch": "main", "head_sha": "abc"},
-                    {"id": 9, "head_branch": "main", "head_sha": "def"},
+                    {"id": 10, "event": "push", "head_branch": "main", "head_sha": "abc"},
+                    {"id": 9, "event": "push", "head_branch": "main", "head_sha": "def"},
                 ]
             }
         if "/actions/workflows" in url:
@@ -1056,11 +1079,13 @@ def test_load_workflow_artifact_limit_two_failure_leaves_destination_unchanged(
     tmp_path, fixture_archive
 ):
     def fake_json_fetcher(url: str, token: str) -> dict:
+        if url.endswith("/repos/Living-Proof-Labs/livingproof-results-github-actions"):
+            return {"default_branch": "main"}
         if "/actions/workflows/7/runs" in url:
             return {
                 "workflow_runs": [
-                    {"id": 10, "head_branch": "main", "head_sha": "abc"},
-                    {"id": 9, "head_branch": "main", "head_sha": "def"},
+                    {"id": 10, "event": "push", "head_branch": "main", "head_sha": "abc"},
+                    {"id": 9, "event": "push", "head_branch": "main", "head_sha": "def"},
                 ]
             }
         if "/actions/workflows" in url:
@@ -1107,3 +1132,369 @@ def test_load_workflow_artifact_limit_two_failure_leaves_destination_unchanged(
             zip_fetcher=failing_zip_fetcher,
         )
     assert not out.exists()
+
+
+def _make_run_archive(base_dir, run_id: str) -> bytes:
+    source = _copy_fixture_store(base_dir)
+    old_dir = source / "runs" / FIXTURE_RUN_ID
+    new_dir = source / "runs" / run_id
+    old_dir.rename(new_dir)
+    manifest = json.loads((new_dir / "run.json").read_text(encoding="utf-8"))
+    manifest["id"] = run_id
+    (new_dir / "run.json").write_text(json.dumps(manifest), encoding="utf-8")
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for path in (source / "runs").rglob("*"):
+            if path.is_file():
+                zf.write(path, path.relative_to(source).as_posix())
+    return buf.getvalue()
+
+
+def test_workflow_history_defaults_to_default_branch_and_honors_include_pull_requests(tmp_path):
+    main_push_id = "0194f0f0-0000-7000-8000-000000000010"
+    main_dispatch_id = "0194f0f0-0000-7000-8000-000000000011"
+    main_schedule_id = "0194f0f0-0000-7000-8000-000000000012"
+    pr_run_id = "0194f0f0-0000-7000-8000-000000000013"
+    pr_target_id = "0194f0f0-0000-7000-8000-000000000014"
+
+    archives = {
+        "840": _make_run_archive(tmp_path / "a840", main_push_id),
+        "830": _make_run_archive(tmp_path / "a830", main_dispatch_id),
+        "820": _make_run_archive(tmp_path / "a820", main_schedule_id),
+        "900": _make_run_archive(tmp_path / "a900", pr_run_id),
+        "890": _make_run_archive(tmp_path / "a890", pr_target_id),
+    }
+
+    runs = [
+        {
+            "id": 90,
+            "run_number": 90,
+            "event": "pull_request",
+            "head_branch": "feat/topic",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 89,
+            "run_number": 89,
+            "event": "pull_request_target",
+            "head_branch": "trunk",
+            "head_repository": {"full_name": "contributor/demo"},
+        },
+        {
+            "id": 88,
+            "run_number": 88,
+            "event": "push",
+            "head_branch": "trunk",
+            "head_repository": {"full_name": "contributor/demo"},
+        },
+        {
+            "id": 87,
+            "run_number": 87,
+            "event": "merge_group",
+            "head_branch": "gh-readonly-queue/trunk/pr-50-abc",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 86,
+            "run_number": 86,
+            "event": "push",
+            "head_branch": "feature/branch",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 85,
+            "run_number": 85,
+            "event": None,
+            "head_branch": "trunk",
+        },
+        {
+            "id": 84,
+            "run_number": 84,
+            "event": "push",
+            "head_branch": "trunk",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 83,
+            "run_number": 83,
+            "event": "workflow_dispatch",
+            "head_branch": "trunk",
+        },
+        {
+            "id": 82,
+            "run_number": 82,
+            "event": "schedule",
+            "head_branch": "trunk",
+        },
+    ]
+
+    # Artifact names deliberately do not encode branch/event, proving filtering uses run metadata.
+    artifacts_by_run = {
+        90: [{"id": 900, "name": "livingproof-results-main-looking-name", "expired": False}],
+        89: [{"id": 890, "name": "livingproof-results-fork-pr-target", "expired": False}],
+        88: [{"id": 880, "name": "livingproof-results-fork-trunk", "expired": False}],
+        87: [{"id": 870, "name": "livingproof-results-merge-group", "expired": False}],
+        86: [{"id": 860, "name": "livingproof-results-feature-push", "expired": False}],
+        85: [{"id": 850, "name": "livingproof-results-missing-event", "expired": False}],
+        84: [{"id": 840, "name": "custom-arbitrary-artifact-name", "expired": False}],
+        83: [{"id": 830, "name": "livingproof-results-dispatch", "expired": False}],
+        82: [{"id": 820, "name": "livingproof-results-schedule", "expired": False}],
+    }
+
+    fetched_artifact_runs: list[int] = []
+
+    def fake_json_fetch(url: str, _token: str) -> dict:
+        if url.endswith("/repos/Living-Proof-Labs/demo"):
+            return {"default_branch": "trunk"}
+        if "/actions/workflows?" in url:
+            return {
+                "workflows": [{"id": 101, "name": "Verify", "path": ".github/workflows/verify.yml"}]
+            }
+        if "/actions/workflows/101/runs?" in url:
+            return {"workflow_runs": runs}
+        for run_id, items in artifacts_by_run.items():
+            if f"/actions/runs/{run_id}/artifacts?" in url:
+                fetched_artifact_runs.append(run_id)
+                return {"artifacts": items}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    default_page = adapter.list_workflow_artifacts_page(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        "tok",
+        limit=10,
+        json_fetcher=fake_json_fetch,
+    )
+    assert [item["id"] for item in default_page.items] == [840, 830, 820]
+    assert [item["event"] for item in default_page.items] == [
+        "push",
+        "workflow_dispatch",
+        "schedule",
+    ]
+    assert default_page.total == 3
+    assert set(fetched_artifact_runs) == {84, 83, 82}
+
+    paged_default = adapter.list_workflow_artifacts_page(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        "tok",
+        limit=2,
+        offset=1,
+        json_fetcher=fake_json_fetch,
+    )
+    assert [item["id"] for item in paged_default.items] == [830, 820]
+    assert paged_default.total == 3
+
+    default_loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        tmp_path / "default-loaded",
+        "tok",
+        limit=5,
+        json_fetcher=fake_json_fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert default_loaded["runs"] == [main_push_id, main_dispatch_id, main_schedule_id]
+
+    opt_in_page = adapter.list_workflow_artifacts_page(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        "tok",
+        include_pull_requests=True,
+        limit=2,
+        offset=1,
+        json_fetcher=fake_json_fetch,
+    )
+    assert [item["id"] for item in opt_in_page.items] == [890, 840]
+    assert opt_in_page.total == 5
+
+    opt_in_loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        tmp_path / "opt-in-loaded",
+        "tok",
+        limit=5,
+        include_pull_requests=True,
+        json_fetcher=fake_json_fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert opt_in_loaded["runs"] == [
+        pr_run_id,
+        pr_target_id,
+        main_push_id,
+        main_dispatch_id,
+        main_schedule_id,
+    ]
+
+
+def test_workflow_history_filters_across_multiple_run_pages_without_pr_crowding(tmp_path):
+    page_one_prs = [
+        {"id": 5000 - i, "event": "pull_request", "head_branch": f"pr-{i}"}
+        for i in range(adapter.MAX_PAGE_LIMIT)
+    ]
+    page_two_runs = [
+        {"id": 4900, "event": "push", "head_branch": "main"},
+        {"id": 4899, "event": "workflow_dispatch", "head_branch": "main"},
+    ]
+    requested_artifact_runs: list[str] = []
+    main_run_id = "0194f0f0-0000-7000-8000-000000000021"
+    main_archive = _make_run_archive(tmp_path / "m4900", main_run_id)
+
+    def fake_json_fetch(url: str, _token: str) -> dict:
+        if url.endswith("/repos/Living-Proof-Labs/demo"):
+            return {"default_branch": "main"}
+        if "/actions/workflows?" in url:
+            return {
+                "workflows": [{"id": 101, "name": "Verify", "path": ".github/workflows/verify.yml"}]
+            }
+        if "/actions/workflows/101/runs?" in url:
+            if "&page=2" in url:
+                return {"workflow_runs": page_two_runs}
+            return {"workflow_runs": page_one_prs}
+        requested_artifact_runs.append(url)
+        if "/actions/runs/4900/artifacts?" in url:
+            return {
+                "artifacts": [{"id": 7490, "name": "livingproof-results-4900", "expired": False}]
+            }
+        if "/actions/runs/4899/artifacts?" in url:
+            return {
+                "artifacts": [{"id": 7489, "name": "livingproof-results-4899", "expired": False}]
+            }
+        raise AssertionError(f"Should not inspect PR run artifacts: {url}")
+
+    page = adapter.list_workflow_artifacts_page(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        "tok",
+        limit=2,
+        json_fetcher=fake_json_fetch,
+    )
+    assert [item["id"] for item in page.items] == [7490, 7489]
+    assert page.total == 2
+    assert len(requested_artifact_runs) == 2
+
+    loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        tmp_path / "loaded",
+        "tok",
+        limit=1,
+        json_fetcher=fake_json_fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: main_archive if aid == "7490" else b"",
+    )
+    assert loaded["runs"] == [main_run_id]
+
+
+def test_load_workflow_artifact_only_pr_runs_raises_actionable_error_and_direct_id_unchanged(
+    tmp_path,
+):
+    pr_run_id = "0194f0f0-0000-7000-8000-000000000031"
+    pr_archive = _make_run_archive(tmp_path / "pr900", pr_run_id)
+
+    def fake_json_fetch(url: str, _token: str) -> dict:
+        if url.endswith("/repos/Living-Proof-Labs/demo"):
+            return {"default_branch": "main"}
+        if "/actions/workflows?" in url:
+            return {
+                "workflows": [{"id": 101, "name": "Verify", "path": ".github/workflows/verify.yml"}]
+            }
+        if "/actions/workflows/101/runs?" in url:
+            return {
+                "workflow_runs": [
+                    {"id": 90, "event": "pull_request", "head_branch": "feat/x"},
+                ]
+            }
+        if "/actions/runs/90/artifacts?" in url:
+            return {"artifacts": [{"id": 900, "name": "livingproof-results-pr", "expired": False}]}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    with pytest.raises(FileNotFoundError, match="--include-pull-requests"):
+        adapter.load_workflow_artifact(
+            "Living-Proof-Labs",
+            "demo",
+            "verify.yml",
+            tmp_path / "default-empty",
+            "tok",
+            json_fetcher=fake_json_fetch,
+            zip_fetcher=lambda *_args: pr_archive,
+        )
+
+    opt_in = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        tmp_path / "opt-in",
+        "tok",
+        include_pull_requests=True,
+        json_fetcher=fake_json_fetch,
+        zip_fetcher=lambda *_args: pr_archive,
+    )
+    assert opt_in["runs"] == [pr_run_id]
+
+    direct = adapter.load_artifact(
+        "Living-Proof-Labs/demo#900",
+        tmp_path / "direct",
+        "tok",
+        fetcher=lambda *_args: pr_archive,
+    )
+    assert direct["runs"] == [pr_run_id]
+
+
+def test_resolve_default_branch_requires_non_empty_string():
+    with pytest.raises(ValueError, match="has no default_branch"):
+        adapter.resolve_default_branch(
+            "Living-Proof-Labs",
+            "demo",
+            "tok",
+            json_fetcher=lambda _u, _t: {"default_branch": ""},
+        )
+
+
+def test_load_workflow_artifact_stops_scanning_once_limit_is_met(tmp_path):
+    first_id = "0194f0f0-0000-7000-8000-000000000041"
+    first_archive = _make_run_archive(tmp_path / "r200", first_id)
+    fetched_run_artifacts: list[str] = []
+
+    def fake_json_fetch(url: str, _token: str) -> dict:
+        if url.endswith("/repos/Living-Proof-Labs/demo"):
+            return {"default_branch": "main"}
+        if "/actions/workflows?" in url:
+            return {
+                "workflows": [{"id": 101, "name": "Verify", "path": ".github/workflows/verify.yml"}]
+            }
+        if "/actions/workflows/101/runs?" in url:
+            if "&page=2" in url:
+                raise AssertionError("load_workflow_artifact should not fetch page 2")
+            return {
+                "workflow_runs": [
+                    {"id": 200, "event": "push", "head_branch": "main"},
+                    *[
+                        {"id": 199 - i, "event": "push", "head_branch": "main"}
+                        for i in range(adapter.MAX_PAGE_LIMIT - 1)
+                    ],
+                ]
+            }
+        fetched_run_artifacts.append(url)
+        if "/actions/runs/200/artifacts?" in url:
+            return {"artifacts": [{"id": 800, "name": "livingproof-results-200", "expired": False}]}
+        raise AssertionError(f"load_workflow_artifact scanned extra run artifacts: {url}")
+
+    loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "verify.yml",
+        tmp_path / "out",
+        "tok",
+        limit=1,
+        json_fetcher=fake_json_fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: first_archive if aid == "800" else b"",
+    )
+    assert loaded["runs"] == [first_id]
+    assert len(fetched_run_artifacts) == 1

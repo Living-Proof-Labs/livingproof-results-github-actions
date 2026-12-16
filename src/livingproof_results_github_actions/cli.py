@@ -32,6 +32,11 @@ def results_github_actions() -> None:
 @click.option("--prefix", default=None, help="Filter artifacts by name prefix.")
 @click.option("--include-expired", is_flag=True, help="Include expired artifacts.")
 @click.option(
+    "--include-pull-requests",
+    is_flag=True,
+    help="Include pull request runs alongside default-branch runs when --workflow is set.",
+)
+@click.option(
     "--limit",
     type=int,
     default=DEFAULT_PAGE_LIMIT,
@@ -51,11 +56,14 @@ def list_command(
     workflow: str | None,
     prefix: str | None,
     include_expired: bool,
+    include_pull_requests: bool,
     limit: int,
     offset: int,
     as_json: bool,
 ) -> None:
     """List available results artifacts in REPO_REF (owner/repo)."""
+    if workflow is None and include_pull_requests:
+        raise click.UsageError("--include-pull-requests requires --workflow.")
     token = _resolve_token()
     try:
         owner, repo = adapter.parse_owner_repo(repo_ref)
@@ -67,6 +75,7 @@ def list_command(
                 token,
                 name_prefix=prefix,
                 include_expired=include_expired,
+                include_pull_requests=include_pull_requests,
                 limit=limit,
                 offset=offset,
             )
@@ -170,7 +179,7 @@ def stage_command(
 @click.option(
     "--prefix",
     default=None,
-    help="Optional artifact name prefix when loading the latest run from --workflow.",
+    help="Optional artifact name prefix when loading runs from --workflow.",
 )
 @click.option(
     "--output",
@@ -186,6 +195,11 @@ def stage_command(
     show_default=True,
     help="Maximum number of recent workflow artifacts to load when --workflow is set.",
 )
+@click.option(
+    "--include-pull-requests",
+    is_flag=True,
+    help="Include pull request runs alongside default-branch runs when --workflow is set.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output index path and run metadata as JSON.")
 def load_command(
     target: str,
@@ -193,9 +207,12 @@ def load_command(
     prefix: str | None,
     output_dir: Path,
     limit: int,
+    include_pull_requests: bool,
     as_json: bool,
 ) -> None:
     """Download TARGET (owner/repo#artifact_id, or owner/repo with --workflow) into OUTPUT."""
+    if workflow is None and include_pull_requests:
+        raise click.UsageError("--include-pull-requests requires --workflow.")
     token = _resolve_token()
     try:
         if workflow is not None:
@@ -207,6 +224,7 @@ def load_command(
                 output_dir,
                 token,
                 name_prefix=prefix,
+                include_pull_requests=include_pull_requests,
                 limit=limit,
             )
         else:

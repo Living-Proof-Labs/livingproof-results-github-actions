@@ -177,6 +177,56 @@ def _github_get_json(url: str, token: str) -> dict[str, Any]:
     return json.loads(raw.decode("utf-8"))
 
 
+_MAX_RUN_PAGES = 30
+
+
+def _is_pull_request_event(event: str) -> bool:
+    return event.startswith("pull_request")
+
+
+def resolve_default_branch(
+    owner: str,
+    repo: str,
+    token: str,
+    *,
+    json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
+) -> str:
+    """Resolve the repository's default branch from ``GET /repos/{owner}/{repo}``."""
+    fetch = json_fetcher or _github_get_json
+    url = f"https://api.github.com/repos/{owner}/{repo}"
+    payload = fetch(url, token)
+    branch = payload.get("default_branch")
+    if not isinstance(branch, str) or not branch.strip():
+        raise ValueError(f"Repository {owner}/{repo} has no default_branch.")
+    return branch.strip()
+
+
+def _is_eligible_workflow_run(
+    run: dict[str, Any],
+    *,
+    owner: str,
+    repo: str,
+    default_branch: str,
+    include_pull_requests: bool,
+) -> bool:
+    """Select default-branch runs by event and branch, optionally including pull requests."""
+    event = str(run.get("event") or "").strip()
+    if not event or event == "merge_group":
+        return False
+    if _is_pull_request_event(event):
+        return include_pull_requests
+    head_repo = run.get("head_repository")
+    if isinstance(head_repo, dict):
+        full_name = head_repo.get("full_name")
+        if (
+            isinstance(full_name, str)
+            and full_name.strip()
+            and full_name.strip().casefold() != f"{owner}/{repo}".casefold()
+        ):
+            return False
+    return run.get("head_branch") == default_branch
+
+
 def resolve_workflow_id(
     owner: str,
     repo: str,
@@ -202,6 +252,83 @@ def resolve_workflow_id(
     raise FileNotFoundError(f"Workflow {target!r} was not found in {owner}/{repo}.")
 
 
+def _collect_workflow_artifacts(
+    owner: str,
+    repo: str,
+    workflow: str,
+    token: str,
+    *,
+    name_prefix: str | None = None,
+    include_expired: bool = False,
+    include_pull_requests: bool = False,
+    max_items: int | None = None,
+    json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    fetch = json_fetcher or _github_get_json
+    default_branch = resolve_default_branch(owner, repo, token, json_fetcher=fetch)
+    workflow_id = resolve_workflow_id(owner, repo, workflow, token, json_fetcher=fetch)
+
+    filtered: list[dict[str, Any]] = []
+    for run_page in range(1, _MAX_RUN_PAGES + 1):
+        runs_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/"
+            f"{workflow_id}/runs?per_page={MAX_PAGE_LIMIT}"
+        )
+        if run_page > 1:
+            runs_url += f"&page={run_page}"
+        runs_payload = fetch(runs_url, token)
+        batch = runs_payload.get("workflow_runs", [])
+        for run in batch:
+            if not _is_eligible_workflow_run(
+                run,
+                owner=owner,
+                repo=repo,
+                default_branch=default_branch,
+                include_pull_requests=include_pull_requests,
+            ):
+                continue
+            run_id = run.get("id")
+            for art_page in range(1, _MAX_RUN_PAGES + 1):
+                artifacts_url = (
+                    f"https://api.github.com/repos/{owner}/{repo}/actions/runs/"
+                    f"{run_id}/artifacts?per_page={MAX_PAGE_LIMIT}"
+                )
+                if art_page > 1:
+                    artifacts_url += f"&page={art_page}"
+                artifacts_payload = fetch(artifacts_url, token)
+                art_batch = artifacts_payload.get("artifacts", [])
+                for item in art_batch:
+                    if not include_expired and item.get("expired", False):
+                        continue
+                    name = str(item.get("name", ""))
+                    if name_prefix and not name.startswith(name_prefix):
+                        continue
+                    artifact_id = item.get("id")
+                    filtered.append(
+                        {
+                            "id": artifact_id,
+                            "name": name,
+                            "run_ref": f"{owner}/{repo}#{artifact_id}",
+                            "workflow_run_id": run_id,
+                            "run_number": run.get("run_number"),
+                            "event": run.get("event"),
+                            "head_branch": run.get("head_branch"),
+                            "head_sha": run.get("head_sha"),
+                            "size_in_bytes": item.get("size_in_bytes"),
+                            "created_at": item.get("created_at"),
+                            "expires_at": item.get("expires_at"),
+                            "expired": bool(item.get("expired", False)),
+                        }
+                    )
+                    if max_items is not None and len(filtered) >= max_items:
+                        return filtered[:max_items]
+                if len(art_batch) < MAX_PAGE_LIMIT:
+                    break
+        if len(batch) < MAX_PAGE_LIMIT:
+            break
+    return filtered
+
+
 def list_workflow_artifacts_page(
     owner: str,
     repo: str,
@@ -210,51 +337,23 @@ def list_workflow_artifacts_page(
     *,
     name_prefix: str | None = None,
     include_expired: bool = False,
+    include_pull_requests: bool = False,
     limit: int = DEFAULT_PAGE_LIMIT,
     offset: int = 0,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> Page[dict[str, Any]]:
-    """List artifacts attached to historical runs of ``workflow`` in ``owner/repo``."""
+    """List artifacts from default-branch runs of ``workflow`` (plus PR runs when requested)."""
     valid_limit, valid_offset = _validate_pagination(limit, offset)
-    fetch = json_fetcher or _github_get_json
-    workflow_id = resolve_workflow_id(owner, repo, workflow, token, json_fetcher=fetch)
-    runs_url = (
-        f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/"
-        f"{workflow_id}/runs?per_page={MAX_PAGE_LIMIT}"
+    filtered = _collect_workflow_artifacts(
+        owner,
+        repo,
+        workflow,
+        token,
+        name_prefix=name_prefix,
+        include_expired=include_expired,
+        include_pull_requests=include_pull_requests,
+        json_fetcher=json_fetcher,
     )
-    runs_payload = fetch(runs_url, token)
-
-    filtered: list[dict[str, Any]] = []
-    for run in runs_payload.get("workflow_runs", []):
-        run_id = run.get("id")
-        artifacts_url = (
-            f"https://api.github.com/repos/{owner}/{repo}/actions/runs/"
-            f"{run_id}/artifacts?per_page={MAX_PAGE_LIMIT}"
-        )
-        artifacts_payload = fetch(artifacts_url, token)
-        for item in artifacts_payload.get("artifacts", []):
-            if not include_expired and item.get("expired", False):
-                continue
-            name = str(item.get("name", ""))
-            if name_prefix and not name.startswith(name_prefix):
-                continue
-            artifact_id = item.get("id")
-            filtered.append(
-                {
-                    "id": artifact_id,
-                    "name": name,
-                    "run_ref": f"{owner}/{repo}#{artifact_id}",
-                    "workflow_run_id": run_id,
-                    "run_number": run.get("run_number"),
-                    "head_branch": run.get("head_branch"),
-                    "head_sha": run.get("head_sha"),
-                    "size_in_bytes": item.get("size_in_bytes"),
-                    "created_at": item.get("created_at"),
-                    "expires_at": item.get("expires_at"),
-                    "expired": bool(item.get("expired", False)),
-                }
-            )
-
     items = filtered[valid_offset : valid_offset + valid_limit]
     return Page(
         items=items,
@@ -570,23 +669,29 @@ def load_workflow_artifact(
     *,
     name_prefix: str | None = None,
     limit: int = 1,
+    include_pull_requests: bool = False,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
     zip_fetcher: Callable[[str, str, str, str], bytes] | None = None,
 ) -> dict[str, Any]:
     """Load up to ``limit`` matching artifacts from historical runs of ``workflow``."""
     if limit < 1:
         raise ValueError("limit must be at least 1.")
-    page = list_workflow_artifacts_page(
+    items = _collect_workflow_artifacts(
         owner,
         repo,
         workflow,
         token,
         name_prefix=name_prefix,
-        limit=limit,
-        offset=0,
+        include_pull_requests=include_pull_requests,
+        max_items=limit,
         json_fetcher=json_fetcher,
     )
-    if not page.items:
+    if not items:
+        if not include_pull_requests:
+            raise FileNotFoundError(
+                f"No active default-branch artifacts found for workflow {workflow!r} "
+                f"in {owner}/{repo}. Pass --include-pull-requests to include pull request runs."
+            )
         raise FileNotFoundError(
             f"No active artifacts found for workflow {workflow!r} in {owner}/{repo}."
         )
@@ -595,7 +700,7 @@ def load_workflow_artifact(
     seen_runs: set[str] = set()
     with tempfile.TemporaryDirectory(prefix="livingproof-stage-") as stage_root:
         stage_dir = Path(stage_root) / "results"
-        for item in page.items:
+        for item in items:
             _, _, artifact_id = parse_run_ref(item["run_ref"])
             archive_bytes = fetcher(owner, repo, artifact_id, token)
             for folder in materialize_results_zip(archive_bytes, stage_dir):

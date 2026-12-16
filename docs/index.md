@@ -10,11 +10,14 @@ Results layout.
 
 ## First useful action
 
-List or load saved artifacts with `GH_TOKEN` or `GITHUB_TOKEN` exported:
+List or load saved default-branch workflow runs (add `--include-pull-requests`
+when Report Action previews or local checks need pull request runs, or target
+`owner/repo#artifact_id` directly) with `GH_TOKEN` or `GITHUB_TOKEN` exported:
 
 ```sh
 livingproof-results-github-actions list owner/repo --workflow verify.yml --prefix livingproof-results- --json
 livingproof-results-github-actions load owner/repo --workflow verify.yml --prefix livingproof-results- --output results
+livingproof-results-github-actions load owner/repo --workflow verify.yml --prefix livingproof-results- --include-pull-requests --output results
 ```
 
 Every command is documented on [Commands](../commands.md), the adapter contract
@@ -23,5 +26,6 @@ is on [Contracts](../contracts.md), and the Python module signatures are on
 
 - [Documentation home](https://docs.livingprooflabs.com/)
 - [Repository overview](../README.md)
+- [History preview](history-preview.md)
 - [Contribute](contribute.md)
 - [Help](../help.md)

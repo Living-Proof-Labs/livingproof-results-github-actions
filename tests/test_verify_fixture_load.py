@@ -161,3 +161,41 @@ def test_verify_fixture_load_rejects_an_empty_workflow_file():
     )
     assert resolved.returncode == 0, resolved.stderr
     assert resolved.stdout == "release.yml"
+
+
+def test_verify_fixture_load_opts_into_pull_requests_only_on_pr_events_and_skips_merge_group():
+    """Workflow-history verification opts into PRs on pull_request events and skips merge_group."""
+    job = _job(_VERIFY_WORKFLOW.read_text(encoding="utf-8"), "verify-fixture-load")
+    assert "if: github.event_name != 'merge_group'" in job
+    assert "GITHUB_EVENT_NAME: ${{ github.event_name }}" in job
+
+    script = _fixture_load_script(job)
+    invocations = _invocations(script)
+    assert [name for name, _line in invocations] == ["list", "load"]
+    for _name, line in invocations:
+        assert "PR_FLAG" in line
+
+    syntax = subprocess.run(
+        ["sh", "-n", "-c", re.sub(r"\$\{\{[^}]+\}\}", "expr", script)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+    prefix = re.sub(
+        r"\$\{\{[^}]+\}\}",
+        "livingproof-results-0193a8f0-0000-7000-8000-000000000001-r1",
+        _script_before_list_and_load(script),
+    )
+    caller = f"{_WORKFLOW_DIR}/verify.yml@refs/heads/main"
+    for event_name, expected in [("pull_request", "--include-pull-requests"), ("push", "")]:
+        checked = subprocess.run(
+            ["sh", "-e", "-c", prefix + '\nprintf "%s" "$PR_FLAG"'],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={"WORKFLOW_REF": caller, "GITHUB_EVENT_NAME": event_name, "PATH": "/usr/bin:/bin"},
+        )
+        assert checked.returncode == 0, checked.stderr
+        assert checked.stdout == expected
