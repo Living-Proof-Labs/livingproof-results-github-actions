@@ -86,27 +86,6 @@ def _run_cli(*args: str, env: dict[str, str] | None = None) -> str:
     return proc.stdout
 
 
-def _run_cli_capture(
-    *args: str, env: dict[str, str] | None = None
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            "uv",
-            "run",
-            "--locked",
-            "--no-sync",
-            "--no-python-downloads",
-            "livingproof-results-github-actions",
-            *args,
-        ],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-
 def _assemble(results_dir: Path, output_dir: Path) -> None:
     subprocess.run(
         [
@@ -362,7 +341,9 @@ def main() -> None:
             )
             _assemble(opt_in_results, REPORTS_DIR / "include-pr")
 
-            revisions_limit3 = _run_cli_capture(
+            rev_limit3_dir = tmp_path / "revisions-limit3"
+            rev_limit2_dir = tmp_path / "revisions-limit2"
+            _run_cli(
                 "load",
                 repo,
                 "--workflow",
@@ -373,10 +354,10 @@ def main() -> None:
                 "3",
                 "--include-pull-requests",
                 "--output",
-                str(tmp_path / "revisions-limit3"),
+                str(rev_limit3_dir),
                 env=env,
             )
-            revisions_limit2 = _run_cli_capture(
+            _run_cli(
                 "load",
                 repo,
                 "--workflow",
@@ -387,20 +368,63 @@ def main() -> None:
                 "2",
                 "--include-pull-requests",
                 "--output",
-                str(tmp_path / "revisions-limit2"),
+                str(rev_limit2_dir),
                 env=env,
             )
-            if revisions_limit2.returncode == 0 and revisions_limit3.returncode == 0:
-                _assemble(tmp_path / "revisions-limit2", REPORTS_DIR / "revisions")
-                rev_detail_note = "Loaded A-r2 and B-r1 cleanly with --limit 2."
-            else:
-                _assemble(FIXTURE_STORE, REPORTS_DIR / "revisions")
-                rev_detail_note = (
-                    "Reproduced failure before fix — "
-                    f"limit=3 exit={revisions_limit3.returncode} ({revisions_limit3.stderr.strip()}); "
-                    f"limit=2 exit={revisions_limit2.returncode} ({revisions_limit2.stderr.strip()}). "
-                    "Static viewer below shows offline fixture fallback until fix commit lands."
+            rev_limit3_index = json.loads(
+                (rev_limit3_dir / "index.json").read_text(encoding="utf-8")
+            )
+            rev_limit2_index = json.loads(
+                (rev_limit2_dir / "index.json").read_text(encoding="utf-8")
+            )
+            if (
+                rev_limit3_index.get("limit") != 3
+                or rev_limit3_index.get("count") != 2
+                or rev_limit3_index.get("more_available") is not False
+            ):
+                raise AssertionError(
+                    f"Unexpected limit=3 revision history index: {rev_limit3_index!r}"
                 )
+            if (
+                rev_limit2_index.get("limit") != 2
+                or rev_limit2_index.get("count") != 2
+                or rev_limit2_index.get("more_available") is not False
+            ):
+                raise AssertionError(
+                    f"Unexpected limit=2 revision history index: {rev_limit2_index!r}"
+                )
+            rev3_ids = {entry["id"] for entry in rev_limit3_index.get("runs", [])}
+            rev2_ids = {entry["id"] for entry in rev_limit2_index.get("runs", [])}
+            if rev2_ids != rev3_ids or len(rev2_ids) != 2:
+                raise AssertionError(
+                    f"Revision history run mismatch between limit=3 ({rev3_ids}) "
+                    f"and limit=2 ({rev2_ids})."
+                )
+            rev_manifests = {
+                entry["id"]: json.loads(
+                    (rev_limit2_dir / "runs" / entry["id"] / "run.json").read_text(encoding="utf-8")
+                )
+                for entry in rev_limit2_index.get("runs", [])
+            }
+            by_rev = {
+                manifest.get("revision"): (run_id, manifest)
+                for run_id, manifest in rev_manifests.items()
+            }
+            if set(by_rev) != {1, 2}:
+                raise AssertionError(
+                    f"Expected revisions {{1, 2}}, got {sorted(by_rev)!r} in {rev_manifests!r}"
+                )
+            rev2_id, rev2_manifest = by_rev[2]
+            rev1_id, _ = by_rev[1]
+            if "late-review" not in json.dumps(rev2_manifest.get("evaluators", [])):
+                raise AssertionError(
+                    f"Expected late-review evaluator in revision 2 manifest for {rev2_id}"
+                )
+            _assemble(rev_limit2_dir, REPORTS_DIR / "revisions")
+            rev_detail_note = (
+                f"Loaded A-r2 ({rev2_id}, including late-review) and B-r1 ({rev1_id}) cleanly "
+                "across --limit 3 and --limit 2 (more_available: false)."
+            )
 
         default_index = json.loads((REPORTS_DIR / "default/index.json").read_text(encoding="utf-8"))
         opt_in_index = json.loads(

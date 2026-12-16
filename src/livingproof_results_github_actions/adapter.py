@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Retrieve and stage GitHub Actions artifacts in the canonical Results folder layout."""
 
+import hashlib
 import json
 import re
-import shutil
 import stat
 import sys
 import tempfile
 import time
 import uuid
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
@@ -22,11 +22,13 @@ from livingproof_results import (
     DEFAULT_PAGE_LIMIT,
     MAX_PAGE_LIMIT,
     Page,
+    RunSnapshot,
     StoreUnavailableError,
     load_run,
     open_stored_run,
     rebuild_index,
     save_run,
+    select_latest_snapshot,
     verify_run,
 )
 
@@ -42,6 +44,11 @@ REPO_PATTERN = re.compile(r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)
 REF_PATTERN = re.compile(
     r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)"
     r"(?:#|/artifacts/)(?P<artifact_id>[1-9][0-9]*)"
+)
+_CANONICAL_SNAPSHOT_NAME_RE = re.compile(
+    r"^livingproof-results-"
+    r"(?P<run_id>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r"-r(?P<revision>[0-9]+)$"
 )
 
 _TRANSIENT_HTTP_CODES = {429, 500, 502, 503, 504}
@@ -254,7 +261,7 @@ def resolve_workflow_id(
     raise FileNotFoundError(f"Workflow {target!r} was not found in {owner}/{repo}.")
 
 
-def _collect_workflow_artifacts(
+def _iter_workflow_run_artifacts(
     owner: str,
     repo: str,
     workflow: str,
@@ -263,16 +270,14 @@ def _collect_workflow_artifacts(
     name_prefix: str | None = None,
     include_expired: bool = False,
     include_pull_requests: bool = False,
-    max_items: int | None = None,
     default_branch: str | None = None,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
+) -> Iterator[list[dict[str, Any]]]:
     fetch = json_fetcher or _github_get_json
     if default_branch is None:
         default_branch = resolve_default_branch(owner, repo, token, json_fetcher=fetch)
     workflow_id = resolve_workflow_id(owner, repo, workflow, token, json_fetcher=fetch)
 
-    filtered: list[dict[str, Any]] = []
     for run_page in range(1, _MAX_RUN_PAGES + 1):
         runs_url = (
             f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/"
@@ -292,6 +297,7 @@ def _collect_workflow_artifacts(
             ):
                 continue
             run_id = run.get("id")
+            run_items: list[dict[str, Any]] = []
             for art_page in range(1, _MAX_RUN_PAGES + 1):
                 artifacts_url = (
                     f"https://api.github.com/repos/{owner}/{repo}/actions/runs/"
@@ -308,7 +314,7 @@ def _collect_workflow_artifacts(
                     if name_prefix and not name.startswith(name_prefix):
                         continue
                     artifact_id = item.get("id")
-                    filtered.append(
+                    run_items.append(
                         {
                             "id": artifact_id,
                             "name": name,
@@ -324,12 +330,42 @@ def _collect_workflow_artifacts(
                             "expired": bool(item.get("expired", False)),
                         }
                     )
-                    if max_items is not None and len(filtered) >= max_items:
-                        return filtered[:max_items]
                 if len(art_batch) < MAX_PAGE_LIMIT:
                     break
+            if run_items:
+                yield run_items
         if len(batch) < MAX_PAGE_LIMIT:
             break
+
+
+def _collect_workflow_artifacts(
+    owner: str,
+    repo: str,
+    workflow: str,
+    token: str,
+    *,
+    name_prefix: str | None = None,
+    include_expired: bool = False,
+    include_pull_requests: bool = False,
+    max_items: int | None = None,
+    default_branch: str | None = None,
+    json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    filtered: list[dict[str, Any]] = []
+    for run_items in _iter_workflow_run_artifacts(
+        owner,
+        repo,
+        workflow,
+        token,
+        name_prefix=name_prefix,
+        include_expired=include_expired,
+        include_pull_requests=include_pull_requests,
+        default_branch=default_branch,
+        json_fetcher=json_fetcher,
+    ):
+        filtered.extend(run_items)
+        if max_items is not None and len(filtered) >= max_items:
+            return filtered[:max_items]
     return filtered
 
 
@@ -665,6 +701,55 @@ def load_artifact(
     }
 
 
+def _parse_canonical_snapshot_name(name: str) -> tuple[str, int] | None:
+    match = _CANONICAL_SNAPSHOT_NAME_RE.match(name)
+    if match is None:
+        return None
+    revision = int(match.group("revision"))
+    if revision < 1:
+        raise ValueError(
+            f"Artifact name {name!r} has invalid revision r{revision}; revisions start at r1."
+        )
+    return match.group("run_id").lower(), revision
+
+
+def _verify_archive_snapshots(
+    archive_bytes: bytes,
+    extract_dir: Path,
+    *,
+    artifact_name: str | None = None,
+) -> list[tuple[RunSnapshot, Path]]:
+    canonical = _parse_canonical_snapshot_name(artifact_name) if artifact_name is not None else None
+    folders = _extract_run_folders(archive_bytes, extract_dir)
+    if not folders:
+        raise ValueError("Artifact archive did not contain any run folders under runs/.")
+    if canonical is not None and len(folders) != 1:
+        raise ValueError(
+            f"Artifact {artifact_name!r} matched canonical single-run naming but contained "
+            f"{len(folders)} run folders."
+        )
+
+    snapshots: list[tuple[RunSnapshot, Path]] = []
+    seen_run_ids: set[str] = set()
+    for folder in folders:
+        run = verify_run(folder)
+        if run.id != folder.name:
+            raise ValueError(f"Run folder {folder.name!r} holds run {run.id!r} in run.json.")
+        manifest_sha256 = hashlib.sha256((folder / "run.json").read_bytes()).hexdigest()
+        snap = RunSnapshot.from_manifest(run.manifest, manifest_sha256=manifest_sha256)
+        if snap.run_id in seen_run_ids:
+            raise ValueError(f"Run {snap.run_id!r} appears more than once in this archive.")
+        seen_run_ids.add(snap.run_id)
+        if canonical is not None and (snap.run_id.lower(), snap.revision) != canonical:
+            expected_run_id, expected_revision = canonical
+            raise ValueError(
+                f"Artifact {artifact_name!r} resolved to run {snap.run_id!r} "
+                f"revision r{snap.revision}, expected {expected_run_id!r} r{expected_revision}."
+            )
+        snapshots.append((snap, folder))
+    return snapshots
+
+
 def load_workflow_artifact(
     owner: str,
     repo: str,
@@ -678,60 +763,91 @@ def load_workflow_artifact(
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
     zip_fetcher: Callable[[str, str, str, str], bytes] | None = None,
 ) -> dict[str, Any]:
-    """Load the newest ``limit`` matching artifacts from historical runs of ``workflow``.
+    """Load the newest ``limit`` distinct runs from historical runs of ``workflow``.
 
-    The loader asks for ``limit + 1`` artifacts. When that extra, older artifact exists,
-    it is saved too, so ``index.json`` (written with ``limit=`` and the repository and
-    branch as ``source``) lists the newest ``limit`` runs and says ``more_available: true``
-    because a run past the limit really exists in the folder. The returned ``runs`` and
-    ``manifests`` name only the runs the index lists.
+    Candidate archives are extracted into a temporary stage, verified, and grouped by
+    run ID so the latest eligible revision per run is selected before applying ``limit``.
+    Up to ``limit + 1`` distinct runs are materialized atomically so ``index.json``
+    (written with ``limit=`` and the repository and branch as ``source``) lists the newest
+    ``limit`` distinct runs and records ``more_available: true`` when an older distinct run
+    exists. The returned ``runs`` and ``manifests`` name only the runs the index lists.
     """
     if limit < 1:
         raise ValueError("limit must be at least 1.")
     fetch = json_fetcher or _github_get_json
     default_branch = resolve_default_branch(owner, repo, token, json_fetcher=fetch)
-    items = _collect_workflow_artifacts(
-        owner,
-        repo,
-        workflow,
-        token,
-        name_prefix=name_prefix,
-        include_pull_requests=include_pull_requests,
-        max_items=limit + 1,
-        default_branch=default_branch,
-        json_fetcher=fetch,
-    )
-    if not items:
-        if not include_pull_requests:
+    fetcher = zip_fetcher or download_artifact_zip
+
+    with tempfile.TemporaryDirectory(prefix="livingproof-stage-") as stage_root:
+        stage_path = Path(stage_root)
+        candidates_by_run: dict[str, list[tuple[RunSnapshot, Path]]] = {}
+        discovered_order: list[str] = []
+        archive_index = 0
+
+        for run_items in _iter_workflow_run_artifacts(
+            owner,
+            repo,
+            workflow,
+            token,
+            name_prefix=name_prefix,
+            include_pull_requests=include_pull_requests,
+            default_branch=default_branch,
+            json_fetcher=fetch,
+        ):
+            for item in run_items:
+                artifact_name = str(item.get("name", ""))
+                canonical = _parse_canonical_snapshot_name(artifact_name)
+                if (
+                    canonical is not None
+                    and canonical[0] not in candidates_by_run
+                    and len(discovered_order) >= limit + 1
+                ):
+                    continue
+                _, _, artifact_id = parse_run_ref(item["run_ref"])
+                archive_bytes = fetcher(owner, repo, artifact_id, token)
+                extract_dir = stage_path / f"artifact-{archive_index}"
+                archive_index += 1
+                for snap, folder in _verify_archive_snapshots(
+                    archive_bytes,
+                    extract_dir,
+                    artifact_name=artifact_name,
+                ):
+                    run_candidates = candidates_by_run.setdefault(snap.run_id, [])
+                    if not run_candidates:
+                        discovered_order.append(snap.run_id)
+                    run_candidates.append((snap, folder))
+                    select_latest_snapshot(
+                        snap.run_id, (candidate for candidate, _ in run_candidates)
+                    )
+            if len(discovered_order) >= limit + 1:
+                break
+
+        if not discovered_order:
+            if not include_pull_requests:
+                raise FileNotFoundError(
+                    f"No active default-branch artifacts found for workflow {workflow!r} "
+                    f"in {owner}/{repo}. Pass --include-pull-requests to include pull request runs."
+                )
             raise FileNotFoundError(
-                f"No active default-branch artifacts found for workflow {workflow!r} "
-                f"in {owner}/{repo}. Pass --include-pull-requests to include pull request runs."
+                f"No active artifacts found for workflow {workflow!r} in {owner}/{repo}."
             )
-        raise FileNotFoundError(
-            f"No active artifacts found for workflow {workflow!r} in {owner}/{repo}."
-        )
+
+        selected_folders: list[Path] = []
+        for run_id in discovered_order[: limit + 1]:
+            run_candidates = candidates_by_run[run_id]
+            winner = select_latest_snapshot(run_id, (snap for snap, _ in run_candidates))
+            winning_folder = next(folder for snap, folder in run_candidates if snap == winner)
+            selected_folders.append(winning_folder)
+
+        _save_all_or_none(output_dir, selected_folders)
+
     source = {"kind": SOURCE_KIND, "location": f"{owner}/{repo}"}
     if not include_pull_requests:
         source["ref"] = default_branch
-    fetcher = zip_fetcher or download_artifact_zip
-    stored_runs: list[str] = []
-    seen_runs: set[str] = set()
-    with tempfile.TemporaryDirectory(prefix="livingproof-stage-") as stage_root:
-        stage_dir = Path(stage_root) / "results"
-        for item in items:
-            _, _, artifact_id = parse_run_ref(item["run_ref"])
-            archive_bytes = fetcher(owner, repo, artifact_id, token)
-            for folder in materialize_results_zip(archive_bytes, stage_dir):
-                if folder.name not in seen_runs:
-                    seen_runs.add(folder.name)
-                    stored_runs.append(folder.name)
-        rebuild_index(stage_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(stage_dir, output_dir, dirs_exist_ok=True)
     index_file = rebuild_index(output_dir, limit=limit, source=source)
     index = json.loads(index_file.read_text(encoding="utf-8"))
     listed = {entry["id"] for entry in index["runs"]}
-    runs = [run_id for run_id in stored_runs if run_id in listed]
+    runs = [run_id for run_id in discovered_order[: limit + 1] if run_id in listed]
     return {
         "index": str(index_file),
         "runs": runs,
