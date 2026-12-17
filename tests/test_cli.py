@@ -397,3 +397,35 @@ def test_stage_without_an_override_refuses_a_source_with_several_runs(tmp_path):
     assert "--artifact-name" in res.output
     assert not stage_dir.exists()
     assert not github_output.exists()
+
+
+def test_stage_accepts_run_provenance_from_verifier_20_12(tmp_path):
+    """Verifier 20.12.0 records robot version and entry point and livingproof packages."""
+    source = tmp_path / "source"
+    make_run(tmp_path / "run", b"payload", run_id=FIXTURE_RUN_ID)
+    save_run(source, tmp_path / "run")
+    run_json = source / "runs" / FIXTURE_RUN_ID / "run.json"
+    manifest = json.loads(run_json.read_text(encoding="utf-8"))
+    manifest["provenance"] = {
+        "robot": {
+            "name": "g1",
+            "distribution": "livingproof-unitree-g1",
+            "version": "5.0.15",
+            "entry_point": "lpl_g1.robot:make_robot",
+        },
+        "packages": [
+            {"distribution": "livingproof-unitree-g1", "version": "5.0.15", "source": "image"},
+            {"distribution": "livingproof-verifier", "version": "20.12.0", "source": "image"},
+        ],
+    }
+    run_json.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stage_dir = tmp_path / "stage"
+    res = CliRunner().invoke(
+        results_github_actions, ["stage", "--source", str(source), "--output", str(stage_dir)]
+    )
+    assert res.exit_code == 0, res.output
+    staged = json.loads(
+        (stage_dir / "runs" / FIXTURE_RUN_ID / "run.json").read_text(encoding="utf-8")
+    )
+    assert staged["provenance"] == manifest["provenance"]
