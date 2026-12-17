@@ -1,0 +1,1 @@
+Synthetic legacy evidence for the Results compatibility test.
