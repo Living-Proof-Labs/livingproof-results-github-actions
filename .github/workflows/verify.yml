@@ -19,6 +19,7 @@ jobs:
       artifact-name: ${{ steps.fixture_action.outputs.artifact-name }}
       legacy-artifact-name: ${{ steps.legacy_name_action.outputs.artifact-name }}
       legacy-artifact-id: ${{ steps.legacy_name_action.outputs.artifact-id }}
+      rev-prefix: ${{ steps.revision_fixtures.outputs.prefix }}
       rev-run-id-a: ${{ steps.revision_fixtures.outputs.run-id-a }}
       rev-run-id-b: ${{ steps.revision_fixtures.outputs.run-id-b }}
       rev-a1-id: ${{ steps.revision_a1.outputs.artifact-id }}
@@ -144,7 +145,9 @@ jobs:
           store_a2 = root / "store-a-r2"
           save_run(store_a2, a_r2_folder)
 
+          prefix = f"revision-history-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"prefix={prefix}\n")
               out.write(f"run-id-a={id_a}\n")
               out.write(f"run-id-b={id_b}\n")
               out.write(f"store-a1={store_a1}\n")
@@ -157,7 +160,7 @@ jobs:
         with:
           source: ${{ steps.revision_fixtures.outputs.store-a1 }}
           run-id: ${{ steps.revision_fixtures.outputs.run-id-a }}
-          artifact-name: revision-history-${{ github.run_id }}-${{ github.run_attempt }}-a-r1
+          artifact-name: ${{ steps.revision_fixtures.outputs.prefix }}a-r1
           retention-days: '1'
       - name: Upload B-r1 revision fixture
         id: revision_b1
@@ -165,7 +168,7 @@ jobs:
         with:
           source: ${{ steps.revision_fixtures.outputs.store-b1 }}
           run-id: ${{ steps.revision_fixtures.outputs.run-id-b }}
-          artifact-name: revision-history-${{ github.run_id }}-${{ github.run_attempt }}-b-r1
+          artifact-name: ${{ steps.revision_fixtures.outputs.prefix }}b-r1
           retention-days: '1'
       - name: Upload Verifier-produced A-r2 revision fixture
         id: revision_a2
@@ -173,7 +176,7 @@ jobs:
         with:
           source: ${{ steps.revision_fixtures.outputs.store-a2 }}
           run-id: ${{ steps.revision_fixtures.outputs.run-id-a }}
-          artifact-name: revision-history-${{ github.run_id }}-${{ github.run_attempt }}-a-r2
+          artifact-name: ${{ steps.revision_fixtures.outputs.prefix }}a-r2
           retention-days: '1'
       - name: Publish test results
         id: report
@@ -286,13 +289,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_REF: ${{ github.workflow_ref }}
-          REV_PREFIX: revision-history-${{ github.run_id }}-${{ github.run_attempt }}-
+          # A partial rerun can reuse fixtures uploaded in an earlier attempt.
+          REV_PREFIX: ${{ needs.verify.outputs.rev-prefix }}
           RUN_A: ${{ needs.verify.outputs.rev-run-id-a }}
           RUN_B: ${{ needs.verify.outputs.rev-run-id-b }}
         run: |
           WORKFLOW_FILE="${WORKFLOW_REF%%@*}"
           WORKFLOW_FILE="${WORKFLOW_FILE##*/}"
           : "${WORKFLOW_FILE:?WORKFLOW_FILE is empty}"
+          : "${REV_PREFIX:?revision fixture prefix is empty}"
           PR_FLAG=""
           if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
             PR_FLAG="--include-pull-requests"
