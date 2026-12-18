@@ -26,7 +26,7 @@ jobs:
       rev-a2-id: ${{ steps.revision_a2.outputs.artifact-id }}
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/living-proof-labs/livingproof:17.2.4-development@sha256:1cc791fb6bb8cd20f1e446a50743cabc419c1cf27b3610ee3243696184ccee3b
+      image: ghcr.io/living-proof-labs/livingproof:17.3.3-development@sha256:880b2ae3e047fd79e4a82777516d12251177801f16974b456d97c36c0e0968e6
       options: --user root
     env:
       UV_PROJECT_ENVIRONMENT: .venv
@@ -212,7 +212,7 @@ jobs:
       actions: read
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/living-proof-labs/livingproof:17.2.4-development@sha256:1cc791fb6bb8cd20f1e446a50743cabc419c1cf27b3610ee3243696184ccee3b
+      image: ghcr.io/living-proof-labs/livingproof:17.3.3-development@sha256:880b2ae3e047fd79e4a82777516d12251177801f16974b456d97c36c0e0968e6
       options: --user root
     env:
       UV_PROJECT_ENVIRONMENT: .venv
@@ -268,7 +268,7 @@ jobs:
       actions: read
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/living-proof-labs/livingproof:17.2.4-development@sha256:1cc791fb6bb8cd20f1e446a50743cabc419c1cf27b3610ee3243696184ccee3b
+      image: ghcr.io/living-proof-labs/livingproof:17.3.3-development@sha256:880b2ae3e047fd79e4a82777516d12251177801f16974b456d97c36c0e0968e6
       options: --user root
     env:
       UV_PROJECT_ENVIRONMENT: .venv
@@ -362,7 +362,7 @@ jobs:
     if: github.event_name == 'pull_request' && github.base_ref == 'main' && github.event.action != 'closed'
     permissions:
       contents: read
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@v1.5.18
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release-candidate.yml@v1.5.19
   verification-gate:
     name: Repository verification gate
     if: always() && github.event.action != 'closed'
@@ -371,7 +371,7 @@ jobs:
     timeout-minutes: 10
     permissions: {}
     steps:
-      - uses: Living-Proof-Labs/release-action/.github/actions/verification-gate@v1.5.18
+      - uses: Living-Proof-Labs/release-action/.github/actions/verification-gate@v1.5.19
         with:
           needs: ${{ toJSON(needs) }}
           required-jobs: verify, verify-fixture-load, verify-revision-history, manual, release-candidate
