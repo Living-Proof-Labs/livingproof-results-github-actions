@@ -1,0 +1,27 @@
+{
+  "format": "livingproof-run-result/2.0.0",
+  "id": "019b0fc0-0000-7000-8000-000000000001",
+  "trial": {
+    "name": "legacy-mock"
+  },
+  "verdict": "PASS",
+  "started_at": "2025-12-16T00:00:00Z",
+  "provenance": {},
+  "evaluators": [
+    {
+      "id": "example",
+      "version": "1.0.0",
+      "verdict": "PASS",
+      "artifacts": []
+    }
+  ],
+  "artifacts": [
+    {
+      "id": "legacy-evidence",
+      "role": "file",
+      "path": "media/evidence.txt",
+      "sha256": "cd0ef80f5fb696dbb0ebe4268ff734cc6cabdae7a91c88ef2b2f9cb801f422da",
+      "media_type": "text/plain"
+    }
+  ]
+}
