@@ -2010,3 +2010,56 @@ def test_load_artifact_exact_id_loads_exact_revision_and_keeps_collision_guard(t
             fetcher=lambda *_a: a_r2,
         )
     assert snapshot(out_r1) == before_r1
+
+
+def test_stage_accepts_review_revision_with_results_4_8_fields(tmp_path):
+    """Stage a graded review revision written with the livingproof-results 4.8.0 fields.
+
+    The revision records ``automated_verdict`` and ``predecessor_sha256``, an
+    ``instructional`` evaluator entry without a verdict, and a ``grading`` evaluator
+    entry. livingproof-results 4.7.1 rejects all of these as schema errors.
+    """
+    import hashlib
+
+    from livingproof_results import RunWriter, verify_run
+
+    first = tmp_path / "first" / "run"
+    run_id = make_run(first)
+    predecessor = hashlib.sha256((first / "run.json").read_bytes()).hexdigest()
+
+    review = tmp_path / "review" / "run"
+    evidence = tmp_path / "review" / "evidence.bin"
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    evidence.write_bytes(b"evidence")
+    writer = RunWriter(review, run_id=run_id)
+    writer.add_file(
+        evidence,
+        "file",
+        title="Evidence",
+        description="Evidence bytes for the store adapter tests.",
+        dest="media/evidence.bin",
+    )
+    writer.add_evaluator("demo", title="Demo", version="1.0.0", verdict="PASS")
+    writer.add_evaluator("ai-agent", title="AI agent", version="1.0.0", verdict="INCONCLUSIVE")
+    writer.add_evaluator("human-review", title="Human review", version="1.0.0", verdict="PASS")
+    writer.finish(trial="demo-trial", verdict="PASS", started_at="2026-12-07T06:00:00Z")
+    manifest_path = review / "run.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["evaluators"][1]["participation"] = "instructional"
+    del manifest["evaluators"][1]["verdict"]
+    manifest["evaluators"][2]["participation"] = "grading"
+    manifest.update(revision=2, automated_verdict="PASS", predecessor_sha256=predecessor)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    verify_run(review)
+
+    source = tmp_path / "source"
+    save_run(source, review)
+    stage_dir = tmp_path / "stage"
+    name = f"livingproof-results-{run_id}-r2"
+    staged, artifact_name = adapter.stage_for_upload(source, stage_dir, artifact_name=name)
+    assert artifact_name == name
+    staged_manifest = json.loads(
+        (staged / "runs" / run_id / "run.json").read_text(encoding="utf-8")
+    )
+    assert staged_manifest == manifest
+    assert (staged / "runs" / run_id / "run.json").read_bytes() == manifest_path.read_bytes()
