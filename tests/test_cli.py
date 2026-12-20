@@ -259,6 +259,107 @@ def test_include_pull_requests_cli_defaults_opt_in_and_validation(tmp_path, monk
     assert "--include-pull-requests requires --workflow" in bad_load.output
 
 
+def test_include_workflow_dispatch_cli_defaults_opt_in_and_validation(tmp_path, monkeypatch):
+    from livingproof_results import Page
+
+    seen_list_flags: list[tuple[bool, bool]] = []
+    seen_load_flags: list[tuple[bool, bool]] = []
+
+    def fake_wf_list(owner, repo, workflow, token, **kwargs):
+        assert (owner, repo, workflow, token) == (
+            "Living-Proof-Labs",
+            "demo",
+            "scenarios.yml",
+            "tok",
+        )
+        seen_list_flags.append(
+            (
+                bool(kwargs.get("include_pull_requests")),
+                bool(kwargs.get("include_workflow_dispatch")),
+            )
+        )
+        return Page(
+            items=[{"run_ref": "Living-Proof-Labs/demo#77", "name": "fixture-results-1"}],
+            total=1,
+            limit=20,
+            offset=0,
+        )
+
+    def fake_wf_load(owner, repo, workflow, output_dir, token, **kwargs):
+        assert (owner, repo, workflow, token) == (
+            "Living-Proof-Labs",
+            "demo",
+            "scenarios.yml",
+            "tok",
+        )
+        seen_load_flags.append(
+            (
+                bool(kwargs.get("include_pull_requests")),
+                bool(kwargs.get("include_workflow_dispatch")),
+            )
+        )
+        return {
+            "index": str(output_dir / "index.json"),
+            "runs": [FIXTURE_RUN_ID],
+            "manifests": {},
+        }
+
+    monkeypatch.setattr(adapter, "list_workflow_artifacts_page", fake_wf_list)
+    monkeypatch.setattr(adapter, "load_workflow_artifact", fake_wf_load)
+
+    runner = CliRunner()
+    for extra in (
+        [],
+        ["--include-workflow-dispatch"],
+        ["--include-pull-requests", "--include-workflow-dispatch"],
+    ):
+        res_list = runner.invoke(
+            results_github_actions,
+            ["list", "Living-Proof-Labs/demo", "--workflow", "scenarios.yml", *extra],
+            env={"GH_TOKEN": "tok"},
+        )
+        assert res_list.exit_code == 0, res_list.output
+        res_load = runner.invoke(
+            results_github_actions,
+            [
+                "load",
+                "Living-Proof-Labs/demo",
+                "--workflow",
+                "scenarios.yml",
+                "--output",
+                str(tmp_path / f"out-{len(extra)}"),
+                *extra,
+            ],
+            env={"GH_TOKEN": "tok"},
+        )
+        assert res_load.exit_code == 0, res_load.output
+
+    assert seen_list_flags == [(False, False), (False, True), (True, True)]
+    assert seen_load_flags == [(False, False), (False, True), (True, True)]
+
+    bad_list = runner.invoke(
+        results_github_actions,
+        ["list", "Living-Proof-Labs/demo", "--include-workflow-dispatch"],
+        env={"GH_TOKEN": "tok"},
+    )
+    assert bad_list.exit_code != 0
+    assert "--include-workflow-dispatch requires --workflow" in bad_list.output
+
+    bad_load = runner.invoke(
+        results_github_actions,
+        [
+            "load",
+            "Living-Proof-Labs/demo#77",
+            "--include-workflow-dispatch",
+            "--output",
+            str(tmp_path / "bad"),
+        ],
+        env={"GH_TOKEN": "tok"},
+    )
+    assert bad_load.exit_code != 0
+    assert "--include-workflow-dispatch requires --workflow" in bad_load.output
+
+
 @pytest.mark.parametrize(
     ("corrupt", "message"),
     [
