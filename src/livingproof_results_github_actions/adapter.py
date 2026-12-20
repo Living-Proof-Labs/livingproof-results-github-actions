@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import logging
 import re
 import stat
 import sys
@@ -24,11 +25,13 @@ from livingproof_results import (
     Page,
     RunSnapshot,
     StoreUnavailableError,
+    VerifiedLegacyRunError,
     load_run,
     open_stored_run,
     rebuild_index,
     save_run,
     select_latest_snapshot,
+    verify_history_run,
     verify_run,
 )
 
@@ -39,6 +42,7 @@ ARTIFACT_NAME_PREFIX = "livingproof-results-"
 # The index.json descriptor's source kind for runs gathered from GitHub Actions artifacts.
 SOURCE_KIND = "github-actions-artifacts"
 INITIAL_REVISION = 1
+_LOG = logging.getLogger(__name__)
 
 REPO_PATTERN = re.compile(r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)")
 REF_PATTERN = re.compile(
@@ -725,6 +729,7 @@ def _verify_archive_snapshots(
     extract_dir: Path,
     *,
     artifact_name: str | None = None,
+    recognize_legacy: bool = False,
 ) -> list[tuple[RunSnapshot, Path]]:
     canonical = _parse_canonical_snapshot_name(artifact_name) if artifact_name is not None else None
     folders = _extract_run_folders(archive_bytes, extract_dir)
@@ -739,7 +744,17 @@ def _verify_archive_snapshots(
     snapshots: list[tuple[RunSnapshot, Path]] = []
     seen_run_ids: set[str] = set()
     for folder in folders:
-        run = verify_run(folder)
+        try:
+            run = (
+                verify_history_run(folder) if recognize_legacy and canonical else verify_run(folder)
+            )
+        except VerifiedLegacyRunError as legacy:
+            if legacy.run_id != folder.name or (legacy.run_id, legacy.revision) != canonical:
+                raise ValueError(
+                    f"Artifact {artifact_name!r} does not match legacy run "
+                    f"{legacy.run_id!r} revision r{legacy.revision} in folder {folder.name!r}."
+                ) from None
+            raise
         if run.id != folder.name:
             raise ValueError(f"Run folder {folder.name!r} holds run {run.id!r} in run.json.")
         manifest_sha256 = hashlib.sha256((folder / "run.json").read_bytes()).hexdigest()
@@ -769,6 +784,7 @@ def load_workflow_artifact(
     include_pull_requests: bool = False,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
     zip_fetcher: Callable[[str, str, str, str], bytes] | None = None,
+    notify_legacy: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Load the newest ``limit`` distinct runs from historical runs of ``workflow``.
 
@@ -778,6 +794,8 @@ def load_workflow_artifact(
     (written with ``limit=`` and the repository and branch as ``source``) lists the newest
     ``limit`` distinct runs and records ``more_available: true`` when an older distinct run
     exists. The returned ``runs`` and ``manifests`` name only the runs the index lists.
+    Default-branch discovery may omit a canonical artifact only after Results independently
+    verifies it as unsupported v3; omissions are reported and never count toward the limit.
     """
     if limit < 1:
         raise ValueError("limit must be at least 1.")
@@ -790,6 +808,8 @@ def load_workflow_artifact(
         candidates_by_run: dict[str, list[tuple[RunSnapshot, Path]]] = {}
         discovered_order: list[str] = []
         archive_index = 0
+        legacy_digests: dict[tuple[str, int], str] = {}
+        legacy_artifacts: list[str] = []
 
         for run_items in _iter_workflow_run_artifacts(
             owner,
@@ -814,11 +834,30 @@ def load_workflow_artifact(
                 archive_bytes = fetcher(owner, repo, artifact_id, token)
                 extract_dir = stage_path / f"artifact-{archive_index}"
                 archive_index += 1
-                for snap, folder in _verify_archive_snapshots(
-                    archive_bytes,
-                    extract_dir,
-                    artifact_name=artifact_name,
-                ):
+                try:
+                    verified = _verify_archive_snapshots(
+                        archive_bytes,
+                        extract_dir,
+                        artifact_name=artifact_name,
+                        recognize_legacy=not include_pull_requests,
+                    )
+                except VerifiedLegacyRunError as legacy:
+                    key = (legacy.run_id, legacy.revision)
+                    digest = hashlib.sha256((legacy.folder / "run.json").read_bytes()).hexdigest()
+                    if legacy_digests.setdefault(key, digest) != digest or any(
+                        candidate.revision == legacy.revision
+                        for candidate, _ in candidates_by_run.get(legacy.run_id, [])
+                    ):
+                        raise ValueError(
+                            f"Conflicting snapshots for {key[0]!r} r{key[1]}."
+                        ) from None
+                    legacy_artifacts.append(f"{item['run_ref']} ({artifact_name})")
+                    continue
+                for snap, folder in verified:
+                    if (snap.run_id, snap.revision) in legacy_digests:
+                        raise ValueError(
+                            f"Conflicting snapshots for {snap.run_id!r} r{snap.revision}."
+                        )
                     run_candidates = candidates_by_run.setdefault(snap.run_id, [])
                     if not run_candidates:
                         discovered_order.append(snap.run_id)
@@ -830,6 +869,12 @@ def load_workflow_artifact(
                 break
 
         if not discovered_order:
+            if legacy_artifacts:
+                raise ValueError(
+                    f"Only {len(legacy_artifacts)} verified but unsupported Results v3 "
+                    "artifact(s) matched. No current History was saved. To include a run, "
+                    "save a new result with current Results."
+                )
             if not include_pull_requests:
                 raise FileNotFoundError(
                     f"No active default-branch artifacts found for workflow {workflow!r} "
@@ -852,6 +897,11 @@ def load_workflow_artifact(
     if not include_pull_requests:
         source["ref"] = default_branch
     index_file = rebuild_index(output_dir, limit=limit, source=source)
+    for artifact in legacy_artifacts:
+        (notify_legacy or _LOG.warning)(
+            f"Omitted verified but unsupported Results v3 artifact {artifact} from History; "
+            "the original artifact is unchanged."
+        )
     index = json.loads(index_file.read_text(encoding="utf-8"))
     listed = {entry["id"] for entry in index["runs"]}
     runs = [run_id for run_id in discovered_order[: limit + 1] if run_id in listed]

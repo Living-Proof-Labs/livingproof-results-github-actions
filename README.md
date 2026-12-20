@@ -49,6 +49,19 @@ livingproof-results-github-actions load owner/repo --workflow verify.yml --inclu
 livingproof-results verify results/runs/<id>
 ```
 
+### Older Results in default-branch History
+
+A canonical single-run v3 artifact is reported on standard error and omitted only
+if its original manifest and evidence pass the released v3 contract. For example,
+`load --workflow verify.yml --json` still writes JSON on standard output and
+continues to search past that artifact for recent current runs. A v3 run is not
+rewritten, saved into current History, or counted toward the History limit.
+
+Corrupt evidence, conflicting snapshots, and names that disagree with an
+artifact's contents are still errors. If every candidate is an unsupported v3
+run, the command fails without saving a History. Loading an explicit artifact ID
+or opting into pull request runs retains strict current-format validation.
+
 In a workflow, [action.yml](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/action.yml) is the push step. [.github/workflows/verify.yml](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/.github/workflows/verify.yml) runs that action on [fixtures/local](https://github.com/Living-Proof-Labs/livingproof-results-github-actions/blob/main/fixtures/local/), then the `verify-fixture-load` job lists and loads the uploaded artifact. That job's permission is `actions: read`.
 
 ## Relationships

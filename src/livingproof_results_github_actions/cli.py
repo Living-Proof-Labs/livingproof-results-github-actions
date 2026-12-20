@@ -234,6 +234,7 @@ def load_command(
                 name_prefix=prefix,
                 include_pull_requests=include_pull_requests,
                 limit=limit,
+                notify_legacy=lambda message: click.echo(message, err=True),
             )
         else:
             result = adapter.load_artifact(target, output_dir, token)
