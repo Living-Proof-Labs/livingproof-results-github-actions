@@ -217,8 +217,9 @@ def _is_eligible_workflow_run(
     repo: str,
     default_branch: str,
     include_pull_requests: bool,
+    include_workflow_dispatch: bool = False,
 ) -> bool:
-    """Select default-branch runs by event and branch, optionally including pull requests."""
+    """Select default-branch runs, with opt-in pull request and workflow_dispatch modes."""
     event = str(run.get("event") or "").strip()
     if not event or event == "merge_group":
         return False
@@ -233,6 +234,9 @@ def _is_eligible_workflow_run(
             and full_name.strip().casefold() != f"{owner}/{repo}".casefold()
         ):
             return False
+    if event == "workflow_dispatch" and include_workflow_dispatch:
+        head_branch = run.get("head_branch")
+        return isinstance(head_branch, str) and bool(head_branch.strip())
     return run.get("head_branch") == default_branch
 
 
@@ -270,6 +274,7 @@ def _iter_workflow_run_artifacts(
     name_prefix: str | None = None,
     include_expired: bool = False,
     include_pull_requests: bool = False,
+    include_workflow_dispatch: bool = False,
     default_branch: str | None = None,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> Iterator[list[dict[str, Any]]]:
@@ -294,6 +299,7 @@ def _iter_workflow_run_artifacts(
                 repo=repo,
                 default_branch=default_branch,
                 include_pull_requests=include_pull_requests,
+                include_workflow_dispatch=include_workflow_dispatch,
             ):
                 continue
             run_id = run.get("id")
@@ -347,6 +353,7 @@ def _collect_workflow_artifacts(
     name_prefix: str | None = None,
     include_expired: bool = False,
     include_pull_requests: bool = False,
+    include_workflow_dispatch: bool = False,
     max_items: int | None = None,
     default_branch: str | None = None,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
@@ -360,6 +367,7 @@ def _collect_workflow_artifacts(
         name_prefix=name_prefix,
         include_expired=include_expired,
         include_pull_requests=include_pull_requests,
+        include_workflow_dispatch=include_workflow_dispatch,
         default_branch=default_branch,
         json_fetcher=json_fetcher,
     ):
@@ -378,11 +386,17 @@ def list_workflow_artifacts_page(
     name_prefix: str | None = None,
     include_expired: bool = False,
     include_pull_requests: bool = False,
+    include_workflow_dispatch: bool = False,
     limit: int = DEFAULT_PAGE_LIMIT,
     offset: int = 0,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> Page[dict[str, Any]]:
-    """List artifacts from default-branch runs of ``workflow`` (plus PR runs when requested)."""
+    """List artifacts from default-branch runs of ``workflow`` with opt-in flags.
+
+    Pass ``include_pull_requests=True`` to include pull request runs and
+    ``include_workflow_dispatch=True`` to include same-repository
+    ``workflow_dispatch`` runs from non-default refs.
+    """
     valid_limit, valid_offset = _validate_pagination(limit, offset)
     filtered = _collect_workflow_artifacts(
         owner,
@@ -392,6 +406,7 @@ def list_workflow_artifacts_page(
         name_prefix=name_prefix,
         include_expired=include_expired,
         include_pull_requests=include_pull_requests,
+        include_workflow_dispatch=include_workflow_dispatch,
         json_fetcher=json_fetcher,
     )
     items = filtered[valid_offset : valid_offset + valid_limit]
@@ -767,6 +782,7 @@ def load_workflow_artifact(
     name_prefix: str | None = None,
     limit: int = 1,
     include_pull_requests: bool = False,
+    include_workflow_dispatch: bool = False,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
     zip_fetcher: Callable[[str, str, str, str], bytes] | None = None,
 ) -> dict[str, Any]:
@@ -775,9 +791,11 @@ def load_workflow_artifact(
     Candidate archives are extracted into a temporary stage, verified, and grouped by
     run ID so the latest eligible revision per run is selected before applying ``limit``.
     Up to ``limit + 1`` distinct runs are materialized atomically so ``index.json``
-    (written with ``limit=`` and the repository and branch as ``source``) lists the newest
-    ``limit`` distinct runs and records ``more_available: true`` when an older distinct run
-    exists. The returned ``runs`` and ``manifests`` name only the runs the index lists.
+    (written with ``limit=`` and the repository as ``source``, plus ``ref`` for the
+    default branch when neither ``include_pull_requests`` nor
+    ``include_workflow_dispatch`` is set) lists the newest ``limit`` distinct runs and
+    records ``more_available: true`` when an older distinct run exists. The returned
+    ``runs`` and ``manifests`` name only the runs the index lists.
     """
     if limit < 1:
         raise ValueError("limit must be at least 1.")
@@ -798,6 +816,7 @@ def load_workflow_artifact(
             token,
             name_prefix=name_prefix,
             include_pull_requests=include_pull_requests,
+            include_workflow_dispatch=include_workflow_dispatch,
             default_branch=default_branch,
             json_fetcher=fetch,
         ):
@@ -830,10 +849,23 @@ def load_workflow_artifact(
                 break
 
         if not discovered_order:
-            if not include_pull_requests:
+            if not include_pull_requests and not include_workflow_dispatch:
                 raise FileNotFoundError(
                     f"No active default-branch artifacts found for workflow {workflow!r} "
-                    f"in {owner}/{repo}. Pass --include-pull-requests to include pull request runs."
+                    f"in {owner}/{repo}. Pass --include-pull-requests for pull request runs "
+                    "or --include-workflow-dispatch for non-default branch workflow_dispatch runs."
+                )
+            if include_pull_requests and not include_workflow_dispatch:
+                raise FileNotFoundError(
+                    f"No active default-branch or pull request artifacts found for workflow "
+                    f"{workflow!r} in {owner}/{repo}. Pass --include-workflow-dispatch to include "
+                    "non-default branch workflow_dispatch runs."
+                )
+            if include_workflow_dispatch and not include_pull_requests:
+                raise FileNotFoundError(
+                    f"No active default-branch or workflow_dispatch artifacts found for workflow "
+                    f"{workflow!r} in {owner}/{repo}. Pass --include-pull-requests to include "
+                    "pull request runs."
                 )
             raise FileNotFoundError(
                 f"No active artifacts found for workflow {workflow!r} in {owner}/{repo}."
@@ -849,7 +881,7 @@ def load_workflow_artifact(
         _save_all_or_none(output_dir, selected_folders)
 
     source = {"kind": SOURCE_KIND, "location": f"{owner}/{repo}"}
-    if not include_pull_requests:
+    if not include_pull_requests and not include_workflow_dispatch:
         source["ref"] = default_branch
     index_file = rebuild_index(output_dir, limit=limit, source=source)
     index = json.loads(index_file.read_text(encoding="utf-8"))
