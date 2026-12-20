@@ -219,7 +219,7 @@ def _is_eligible_workflow_run(
     include_pull_requests: bool,
     include_workflow_dispatch: bool = False,
 ) -> bool:
-    """Select default-branch runs by event and branch, with opt-in PR and dispatch modes."""
+    """Select default-branch runs, with opt-in pull request and workflow_dispatch modes."""
     event = str(run.get("event") or "").strip()
     if not event or event == "merge_group":
         return False
@@ -235,7 +235,8 @@ def _is_eligible_workflow_run(
         ):
             return False
     if event == "workflow_dispatch" and include_workflow_dispatch:
-        return True
+        head_branch = run.get("head_branch")
+        return isinstance(head_branch, str) and bool(head_branch.strip())
     return run.get("head_branch") == default_branch
 
 
@@ -390,7 +391,12 @@ def list_workflow_artifacts_page(
     offset: int = 0,
     json_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> Page[dict[str, Any]]:
-    """List artifacts from default-branch runs of ``workflow`` (with opt-in PR/dispatch runs)."""
+    """List artifacts from default-branch runs of ``workflow`` with opt-in flags.
+
+    Pass ``include_pull_requests=True`` to include pull request runs and
+    ``include_workflow_dispatch=True`` to include same-repository
+    ``workflow_dispatch`` runs from non-default refs.
+    """
     valid_limit, valid_offset = _validate_pagination(limit, offset)
     filtered = _collect_workflow_artifacts(
         owner,

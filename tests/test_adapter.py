@@ -2142,6 +2142,55 @@ def test_workflow_history_honors_include_workflow_dispatch_and_keeps_guards(tmp_
             "event": "",
             "head_branch": "feat/blank-event",
         },
+        {
+            "id": 210,
+            "run_number": 210,
+            "event": "workflow_dispatch",
+            "head_branch": "   ",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 211,
+            "run_number": 211,
+            "event": "workflow_dispatch_extra",
+            "head_branch": "feat/lookalike",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 212,
+            "run_number": 212,
+            "event": "repository_dispatch",
+            "head_branch": "feat/repo-dispatch",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 213,
+            "run_number": 213,
+            "event": "workflow_call",
+            "head_branch": "feat/call",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 214,
+            "run_number": 214,
+            "event": "schedule",
+            "head_branch": "feat/schedule",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 215,
+            "run_number": 215,
+            "event": "workflow_dispatch",
+            "head_branch": "feat/padded-fork",
+            "head_repository": {"full_name": " contributor/demo "},
+        },
+        {
+            "id": 216,
+            "run_number": 216,
+            "event": "pull_request_target",
+            "head_branch": "main",
+            "head_repository": {"full_name": "contributor/demo"},
+        },
     ]
 
     artifacts_by_run = {
@@ -2154,6 +2203,13 @@ def test_workflow_history_honors_include_workflow_dispatch_and_keeps_guards(tmp_
         207: [{"id": 9070, "name": "livingproof-results-merge-group", "expired": False}],
         208: [{"id": 904, "name": "livingproof-results-main-push", "expired": False}],
         209: [{"id": 9090, "name": "livingproof-results-blank-event", "expired": False}],
+        210: [{"id": 9100, "name": "livingproof-results-blank-branch", "expired": False}],
+        211: [{"id": 9110, "name": "livingproof-results-lookalike", "expired": False}],
+        212: [{"id": 9120, "name": "livingproof-results-repo-dispatch", "expired": False}],
+        213: [{"id": 9130, "name": "livingproof-results-workflow-call", "expired": False}],
+        214: [{"id": 9140, "name": "livingproof-results-branch-schedule", "expired": False}],
+        215: [{"id": 9150, "name": "livingproof-results-padded-fork", "expired": False}],
+        216: [{"id": 9160, "name": "livingproof-results-pr-target", "expired": False}],
     }
 
     fetched_artifact_runs: list[int] = []
@@ -2237,6 +2293,8 @@ def test_workflow_history_honors_include_workflow_dispatch_and_keeps_guards(tmp_
     )
     assert prefixed_loaded["runs"] == [dispatch_same_repo_id]
 
+    pr_target_id = "0194f0f0-0000-7000-8000-000000000106"
+    archives["9160"] = _make_run_archive(tmp_path / "a9160", pr_target_id)
     both_loaded = adapter.load_workflow_artifact(
         "Living-Proof-Labs",
         "demo",
@@ -2255,7 +2313,12 @@ def test_workflow_history_honors_include_workflow_dispatch_and_keeps_guards(tmp_
         dispatch_no_repo_id,
         pr_run_id,
         main_push_id,
+        pr_target_id,
     ]
+    assert both_loaded["source"] == {
+        "kind": adapter.SOURCE_KIND,
+        "location": "Living-Proof-Labs/demo",
+    }
 
 
 def test_load_workflow_artifact_only_dispatch_or_pr_reports_matching_flag(tmp_path):
@@ -2287,7 +2350,7 @@ def test_load_workflow_artifact_only_dispatch_or_pr_reports_matching_flag(tmp_pa
         [{"id": 50, "event": "workflow_dispatch", "head_branch": "feat/x"}],
         {50: [{"id": 500, "name": "livingproof-results-50-1-walk", "expired": False}]},
     )
-    with pytest.raises(FileNotFoundError, match="--include-workflow-dispatch"):
+    with pytest.raises(FileNotFoundError) as default_exc:
         adapter.load_workflow_artifact(
             "Living-Proof-Labs",
             "demo",
@@ -2297,7 +2360,10 @@ def test_load_workflow_artifact_only_dispatch_or_pr_reports_matching_flag(tmp_pa
             json_fetcher=dispatch_only_fetch,
             zip_fetcher=lambda *_args: dispatch_archive,
         )
-    with pytest.raises(FileNotFoundError, match="--include-workflow-dispatch"):
+    assert "--include-pull-requests" in str(default_exc.value)
+    assert "--include-workflow-dispatch" in str(default_exc.value)
+
+    with pytest.raises(FileNotFoundError) as pr_only_exc:
         adapter.load_workflow_artifact(
             "Living-Proof-Labs",
             "demo",
@@ -2308,6 +2374,9 @@ def test_load_workflow_artifact_only_dispatch_or_pr_reports_matching_flag(tmp_pa
             json_fetcher=dispatch_only_fetch,
             zip_fetcher=lambda *_args: dispatch_archive,
         )
+    assert "--include-workflow-dispatch" in str(pr_only_exc.value)
+    assert "--include-pull-requests" not in str(pr_only_exc.value)
+
     loaded_dispatch = adapter.load_workflow_artifact(
         "Living-Proof-Labs",
         "demo",
@@ -2324,7 +2393,7 @@ def test_load_workflow_artifact_only_dispatch_or_pr_reports_matching_flag(tmp_pa
         [{"id": 60, "event": "pull_request", "head_branch": "feat/y"}],
         {60: [{"id": 600, "name": "livingproof-results-pr", "expired": False}]},
     )
-    with pytest.raises(FileNotFoundError, match="--include-pull-requests"):
+    with pytest.raises(FileNotFoundError) as dispatch_only_exc:
         adapter.load_workflow_artifact(
             "Living-Proof-Labs",
             "demo",
@@ -2335,6 +2404,8 @@ def test_load_workflow_artifact_only_dispatch_or_pr_reports_matching_flag(tmp_pa
             json_fetcher=pr_only_fetch,
             zip_fetcher=lambda *_args: pr_archive,
         )
+    assert "--include-pull-requests" in str(dispatch_only_exc.value)
+    assert "--include-workflow-dispatch" not in str(dispatch_only_exc.value)
 
     empty_fetch = make_fetcher([], {})
     with pytest.raises(

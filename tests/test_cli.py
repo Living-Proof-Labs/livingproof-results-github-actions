@@ -273,10 +273,7 @@ def test_include_workflow_dispatch_cli_defaults_opt_in_and_validation(tmp_path, 
             "tok",
         )
         seen_list_flags.append(
-            (
-                bool(kwargs.get("include_pull_requests")),
-                bool(kwargs.get("include_workflow_dispatch")),
-            )
+            (kwargs["include_pull_requests"], kwargs["include_workflow_dispatch"])
         )
         return Page(
             items=[{"run_ref": "Living-Proof-Labs/demo#77", "name": "fixture-results-1"}],
@@ -293,10 +290,7 @@ def test_include_workflow_dispatch_cli_defaults_opt_in_and_validation(tmp_path, 
             "tok",
         )
         seen_load_flags.append(
-            (
-                bool(kwargs.get("include_pull_requests")),
-                bool(kwargs.get("include_workflow_dispatch")),
-            )
+            (kwargs["include_pull_requests"], kwargs["include_workflow_dispatch"])
         )
         return {
             "index": str(output_dir / "index.json"),
@@ -308,10 +302,12 @@ def test_include_workflow_dispatch_cli_defaults_opt_in_and_validation(tmp_path, 
     monkeypatch.setattr(adapter, "load_workflow_artifact", fake_wf_load)
 
     runner = CliRunner()
-    for extra in (
-        [],
-        ["--include-workflow-dispatch"],
-        ["--include-pull-requests", "--include-workflow-dispatch"],
+    for idx, extra in enumerate(
+        (
+            [],
+            ["--include-workflow-dispatch"],
+            ["--include-pull-requests", "--include-workflow-dispatch"],
+        )
     ):
         res_list = runner.invoke(
             results_github_actions,
@@ -327,7 +323,7 @@ def test_include_workflow_dispatch_cli_defaults_opt_in_and_validation(tmp_path, 
                 "--workflow",
                 "scenarios.yml",
                 "--output",
-                str(tmp_path / f"out-{len(extra)}"),
+                str(tmp_path / f"out-{idx}"),
                 *extra,
             ],
             env={"GH_TOKEN": "tok"},

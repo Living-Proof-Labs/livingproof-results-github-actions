@@ -103,8 +103,16 @@ def test_load_with_pull_requests_records_no_single_branch(tmp_path):
     assert index["source"] == {"kind": "github-actions-artifacts", "location": f"{OWNER}/{REPO}"}
 
 
-def test_load_with_workflow_dispatch_records_no_single_branch(tmp_path):
-    _, loaded, index, _ = _load(tmp_path, 2, 20, include_workflow_dispatch=True)
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"include_workflow_dispatch": True},
+        {"include_pull_requests": True, "include_workflow_dispatch": True},
+    ],
+    ids=["workflow-dispatch", "both"],
+)
+def test_load_with_workflow_dispatch_records_no_single_branch(tmp_path, flags):
+    _, loaded, index, _ = _load(tmp_path, 2, 20, **flags)
     expected = {"kind": "github-actions-artifacts", "location": f"{OWNER}/{REPO}"}
     assert index["source"] == expected
     assert loaded["source"] == expected
