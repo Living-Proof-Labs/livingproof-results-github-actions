@@ -11,13 +11,15 @@ Results layout.
 ## First useful action
 
 List or load saved default-branch workflow runs (add `--include-pull-requests`
-when Report Action previews or local checks need pull request runs, or target
+for pull request runs, `--include-workflow-dispatch` for same-repository
+`workflow_dispatch` runs on non-default branches, or target
 `owner/repo#artifact_id` directly) with `GH_TOKEN` or `GITHUB_TOKEN` exported:
 
 ```sh
 livingproof-results-github-actions list owner/repo --workflow verify.yml --prefix livingproof-results- --json
 livingproof-results-github-actions load owner/repo --workflow verify.yml --prefix livingproof-results- --output results
 livingproof-results-github-actions load owner/repo --workflow verify.yml --prefix livingproof-results- --include-pull-requests --output results
+livingproof-results-github-actions load owner/repo --workflow scenarios.yml --prefix livingproof-results- --include-workflow-dispatch --output results
 ```
 
 Every command is documented on [Commands](../commands.md), the adapter contract

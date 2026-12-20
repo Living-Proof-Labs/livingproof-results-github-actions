@@ -20,7 +20,7 @@ jobs:
       vars.RELEASES_ENABLED != 'false' && needs.verify.result == 'success'
     permissions:
       contents: write
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@v1.5.15
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@v1.5.22
     with:
       draft-release: true
   package:
@@ -76,7 +76,7 @@ jobs:
         working-directory: dist
         run: sha256sum --strict -c SHA256SUMS
       - name: Attach assets and publish draft release
-        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@8084b8c67004b020e63d3912f620c45c87e88d69 # v10.0.28
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@dd34702faeadea9e9d3c0a7a9ccd11402ef094f4 # v10.0.46
         with:
           asset-policy: strict
           tag: ${{ needs.release.outputs.git-tag }}
@@ -104,7 +104,7 @@ jobs:
       group: queue-pypi-${{ needs.release.outputs.git-tag }}
       cancel-in-progress: false
     steps:
-      - uses: Living-Proof-Labs/pypi-action/.github/actions/dispatch-pypi@51a2e3fc429949b665b2ba92b8b35376ac63d2e6 # v1.3.6
+      - uses: Living-Proof-Labs/pypi-action/.github/actions/dispatch-pypi@6fe21cb4a5387c9083b8188104621afc1f9952d1 # v1.3.17
         with:
           tag: ${{ needs.release.outputs.git-tag }}
           source-sha: ${{ needs.release.outputs.commit }}
@@ -126,7 +126,7 @@ jobs:
           ref: ${{ needs.release.outputs.git-tag }}
           persist-credentials: false
       - id: build
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/build-manual@66e94a1c7d6c0baef0d7e52b4ec2034412286531 # v2.4.0
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/build-manual@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
         with:
           mode: release
           version: ${{ needs.release.outputs.version }}
@@ -252,12 +252,15 @@ jobs:
           test -f "$RUNNER_TEMP/release-manual/index.html"
       - name: Assemble the release manual with open PR previews
         if: steps.freshness.outputs.current == 'true'
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@66e94a1c7d6c0baef0d7e52b4ec2034412286531 # v2.4.0
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
         with:
           main-dir: ${{ runner.temp }}/release-manual
           preview-workflow: verify.yml
           output-dir: ${{ runner.temp }}/combined-site
+          artifact-name: github-pages-${{ github.run_attempt }}
       - name: Deploy manual
         if: steps.freshness.outputs.current == 'true'
         id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

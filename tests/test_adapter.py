@@ -2010,3 +2010,416 @@ def test_load_artifact_exact_id_loads_exact_revision_and_keeps_collision_guard(t
             fetcher=lambda *_a: a_r2,
         )
     assert snapshot(out_r1) == before_r1
+
+
+def test_stage_accepts_review_revision_with_results_4_8_fields(tmp_path):
+    """Stage a graded review revision written with the livingproof-results 4.8.0 fields.
+
+    The revision records ``automated_verdict`` and ``predecessor_sha256``, an
+    ``instructional`` evaluator entry without a verdict, and a ``grading`` evaluator
+    entry. livingproof-results 4.7.1 rejects all of these as schema errors.
+    """
+    import hashlib
+
+    from livingproof_results import RunWriter, verify_run
+
+    first = tmp_path / "first" / "run"
+    run_id = make_run(first)
+    predecessor = hashlib.sha256((first / "run.json").read_bytes()).hexdigest()
+
+    review = tmp_path / "review" / "run"
+    evidence = tmp_path / "review" / "evidence.bin"
+    evidence.parent.mkdir(parents=True, exist_ok=True)
+    evidence.write_bytes(b"evidence")
+    writer = RunWriter(review, run_id=run_id)
+    writer.add_file(
+        evidence,
+        "file",
+        title="Evidence",
+        description="Evidence bytes for the store adapter tests.",
+        dest="media/evidence.bin",
+    )
+    writer.add_evaluator("demo", title="Demo", version="1.0.0", verdict="PASS")
+    writer.add_evaluator("ai-agent", title="AI agent", version="1.0.0", verdict="INCONCLUSIVE")
+    writer.add_evaluator("human-review", title="Human review", version="1.0.0", verdict="PASS")
+    writer.finish(trial="demo-trial", verdict="PASS", started_at="2026-12-07T06:00:00Z")
+    manifest_path = review / "run.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["evaluators"][1]["participation"] = "instructional"
+    del manifest["evaluators"][1]["verdict"]
+    manifest["evaluators"][2]["participation"] = "grading"
+    manifest.update(revision=2, automated_verdict="PASS", predecessor_sha256=predecessor)
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    verify_run(review)
+
+    source = tmp_path / "source"
+    save_run(source, review)
+    stage_dir = tmp_path / "stage"
+    name = f"livingproof-results-{run_id}-r2"
+    staged, artifact_name = adapter.stage_for_upload(source, stage_dir, artifact_name=name)
+    assert artifact_name == name
+    staged_manifest = json.loads(
+        (staged / "runs" / run_id / "run.json").read_text(encoding="utf-8")
+    )
+    assert staged_manifest == manifest
+    assert (staged / "runs" / run_id / "run.json").read_bytes() == manifest_path.read_bytes()
+
+
+def test_workflow_history_honors_include_workflow_dispatch_and_keeps_guards(tmp_path):
+    dispatch_same_repo_id = "0194f0f0-0000-7000-8000-000000000101"
+    dispatch_casefold_id = "0194f0f0-0000-7000-8000-000000000102"
+    dispatch_no_repo_id = "0194f0f0-0000-7000-8000-000000000103"
+    main_push_id = "0194f0f0-0000-7000-8000-000000000104"
+    pr_run_id = "0194f0f0-0000-7000-8000-000000000105"
+
+    archives = {
+        "901": _make_run_archive(tmp_path / "a901", dispatch_same_repo_id),
+        "902": _make_run_archive(tmp_path / "a902", dispatch_casefold_id),
+        "903": _make_run_archive(tmp_path / "a903", dispatch_no_repo_id),
+        "904": _make_run_archive(tmp_path / "a904", main_push_id),
+        "905": _make_run_archive(tmp_path / "a905", pr_run_id),
+    }
+
+    runs = [
+        {
+            "id": 201,
+            "run_number": 201,
+            "event": "workflow_dispatch",
+            "head_branch": "feat/pr-branch",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 202,
+            "run_number": 202,
+            "event": "workflow_dispatch",
+            "head_branch": "feat/casefold",
+            "head_repository": {"full_name": "living-proof-labs/DEMO"},
+        },
+        {
+            "id": 203,
+            "run_number": 203,
+            "event": "workflow_dispatch",
+            "head_branch": "feat/omitted-head-repo",
+        },
+        {
+            "id": 204,
+            "run_number": 204,
+            "event": "workflow_dispatch",
+            "head_branch": "feat/fork",
+            "head_repository": {"full_name": "contributor/demo"},
+        },
+        {
+            "id": 205,
+            "run_number": 205,
+            "event": "push",
+            "head_branch": "feat/push",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 206,
+            "run_number": 206,
+            "event": "pull_request",
+            "head_branch": "feat/pr",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 207,
+            "run_number": 207,
+            "event": "merge_group",
+            "head_branch": "gh-readonly-queue/main/pr-1-abc",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 208,
+            "run_number": 208,
+            "event": "push",
+            "head_branch": "main",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 209,
+            "run_number": 209,
+            "event": "",
+            "head_branch": "feat/blank-event",
+        },
+        {
+            "id": 210,
+            "run_number": 210,
+            "event": "workflow_dispatch",
+            "head_branch": "   ",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 211,
+            "run_number": 211,
+            "event": "workflow_dispatch_extra",
+            "head_branch": "feat/lookalike",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 212,
+            "run_number": 212,
+            "event": "repository_dispatch",
+            "head_branch": "feat/repo-dispatch",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 213,
+            "run_number": 213,
+            "event": "workflow_call",
+            "head_branch": "feat/call",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 214,
+            "run_number": 214,
+            "event": "schedule",
+            "head_branch": "feat/schedule",
+            "head_repository": {"full_name": "Living-Proof-Labs/demo"},
+        },
+        {
+            "id": 215,
+            "run_number": 215,
+            "event": "workflow_dispatch",
+            "head_branch": "feat/padded-fork",
+            "head_repository": {"full_name": " contributor/demo "},
+        },
+        {
+            "id": 216,
+            "run_number": 216,
+            "event": "pull_request_target",
+            "head_branch": "main",
+            "head_repository": {"full_name": "contributor/demo"},
+        },
+    ]
+
+    artifacts_by_run = {
+        201: [{"id": 901, "name": "livingproof-results-201-1-walk-hallway", "expired": False}],
+        202: [{"id": 902, "name": "livingproof-results-202-1-walk-corner", "expired": False}],
+        203: [{"id": 903, "name": "livingproof-results-203-1-walk-turn", "expired": False}],
+        204: [{"id": 9040, "name": "livingproof-results-fork-dispatch", "expired": False}],
+        205: [{"id": 9050, "name": "livingproof-results-branch-push", "expired": False}],
+        206: [{"id": 905, "name": "livingproof-results-pr", "expired": False}],
+        207: [{"id": 9070, "name": "livingproof-results-merge-group", "expired": False}],
+        208: [{"id": 904, "name": "livingproof-results-main-push", "expired": False}],
+        209: [{"id": 9090, "name": "livingproof-results-blank-event", "expired": False}],
+        210: [{"id": 9100, "name": "livingproof-results-blank-branch", "expired": False}],
+        211: [{"id": 9110, "name": "livingproof-results-lookalike", "expired": False}],
+        212: [{"id": 9120, "name": "livingproof-results-repo-dispatch", "expired": False}],
+        213: [{"id": 9130, "name": "livingproof-results-workflow-call", "expired": False}],
+        214: [{"id": 9140, "name": "livingproof-results-branch-schedule", "expired": False}],
+        215: [{"id": 9150, "name": "livingproof-results-padded-fork", "expired": False}],
+        216: [{"id": 9160, "name": "livingproof-results-pr-target", "expired": False}],
+    }
+
+    fetched_artifact_runs: list[int] = []
+
+    def fake_json_fetch(url: str, _token: str) -> dict:
+        if url.endswith("/repos/Living-Proof-Labs/demo"):
+            return {"default_branch": "main"}
+        if "/actions/workflows?" in url:
+            return {
+                "workflows": [
+                    {"id": 301, "name": "Scenarios", "path": ".github/workflows/scenarios.yml"}
+                ]
+            }
+        if "/actions/workflows/301/runs?" in url:
+            return {"workflow_runs": runs}
+        for run_id, items in artifacts_by_run.items():
+            if f"/actions/runs/{run_id}/artifacts?" in url:
+                fetched_artifact_runs.append(run_id)
+                return {"artifacts": items}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    default_page = adapter.list_workflow_artifacts_page(
+        "Living-Proof-Labs",
+        "demo",
+        "scenarios.yml",
+        "tok",
+        limit=10,
+        json_fetcher=fake_json_fetch,
+    )
+    assert [item["id"] for item in default_page.items] == [904]
+    assert set(fetched_artifact_runs) == {208}
+
+    fetched_artifact_runs.clear()
+    dispatch_page = adapter.list_workflow_artifacts_page(
+        "Living-Proof-Labs",
+        "demo",
+        "scenarios.yml",
+        "tok",
+        include_workflow_dispatch=True,
+        limit=2,
+        offset=1,
+        json_fetcher=fake_json_fetch,
+    )
+    assert [item["id"] for item in dispatch_page.items] == [902, 903]
+    assert dispatch_page.total == 4
+    assert set(fetched_artifact_runs) == {201, 202, 203, 208}
+
+    dispatch_loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "scenarios.yml",
+        tmp_path / "dispatch-loaded",
+        "tok",
+        limit=5,
+        include_workflow_dispatch=True,
+        json_fetcher=fake_json_fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert dispatch_loaded["runs"] == [
+        dispatch_same_repo_id,
+        dispatch_casefold_id,
+        dispatch_no_repo_id,
+        main_push_id,
+    ]
+    assert dispatch_loaded["source"] == {
+        "kind": adapter.SOURCE_KIND,
+        "location": "Living-Proof-Labs/demo",
+    }
+
+    prefixed_loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "scenarios.yml",
+        tmp_path / "prefixed-loaded",
+        "tok",
+        name_prefix="livingproof-results-201-1-",
+        limit=5,
+        include_workflow_dispatch=True,
+        json_fetcher=fake_json_fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert prefixed_loaded["runs"] == [dispatch_same_repo_id]
+
+    pr_target_id = "0194f0f0-0000-7000-8000-000000000106"
+    archives["9160"] = _make_run_archive(tmp_path / "a9160", pr_target_id)
+    both_loaded = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "scenarios.yml",
+        tmp_path / "both-loaded",
+        "tok",
+        limit=10,
+        include_pull_requests=True,
+        include_workflow_dispatch=True,
+        json_fetcher=fake_json_fetch,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    assert both_loaded["runs"] == [
+        dispatch_same_repo_id,
+        dispatch_casefold_id,
+        dispatch_no_repo_id,
+        pr_run_id,
+        main_push_id,
+        pr_target_id,
+    ]
+    assert both_loaded["source"] == {
+        "kind": adapter.SOURCE_KIND,
+        "location": "Living-Proof-Labs/demo",
+    }
+
+
+def test_load_workflow_artifact_only_dispatch_or_pr_reports_matching_flag(tmp_path):
+    dispatch_run_id = "0194f0f0-0000-7000-8000-000000000201"
+    dispatch_archive = _make_run_archive(tmp_path / "d201", dispatch_run_id)
+    pr_run_id = "0194f0f0-0000-7000-8000-000000000202"
+    pr_archive = _make_run_archive(tmp_path / "p202", pr_run_id)
+
+    def make_fetcher(runs, artifacts):
+        def fake_json_fetch(url: str, _token: str) -> dict:
+            if url.endswith("/repos/Living-Proof-Labs/demo"):
+                return {"default_branch": "main"}
+            if "/actions/workflows?" in url:
+                return {
+                    "workflows": [
+                        {"id": 401, "name": "Scenarios", "path": ".github/workflows/scenarios.yml"}
+                    ]
+                }
+            if "/actions/workflows/401/runs?" in url:
+                return {"workflow_runs": runs}
+            for run_id, items in artifacts.items():
+                if f"/actions/runs/{run_id}/artifacts?" in url:
+                    return {"artifacts": items}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        return fake_json_fetch
+
+    dispatch_only_fetch = make_fetcher(
+        [{"id": 50, "event": "workflow_dispatch", "head_branch": "feat/x"}],
+        {50: [{"id": 500, "name": "livingproof-results-50-1-walk", "expired": False}]},
+    )
+    with pytest.raises(FileNotFoundError) as default_exc:
+        adapter.load_workflow_artifact(
+            "Living-Proof-Labs",
+            "demo",
+            "scenarios.yml",
+            tmp_path / "default-empty",
+            "tok",
+            json_fetcher=dispatch_only_fetch,
+            zip_fetcher=lambda *_args: dispatch_archive,
+        )
+    assert "--include-pull-requests" in str(default_exc.value)
+    assert "--include-workflow-dispatch" in str(default_exc.value)
+
+    with pytest.raises(FileNotFoundError) as pr_only_exc:
+        adapter.load_workflow_artifact(
+            "Living-Proof-Labs",
+            "demo",
+            "scenarios.yml",
+            tmp_path / "pr-only-empty",
+            "tok",
+            include_pull_requests=True,
+            json_fetcher=dispatch_only_fetch,
+            zip_fetcher=lambda *_args: dispatch_archive,
+        )
+    assert "--include-workflow-dispatch" in str(pr_only_exc.value)
+    assert "--include-pull-requests" not in str(pr_only_exc.value)
+
+    loaded_dispatch = adapter.load_workflow_artifact(
+        "Living-Proof-Labs",
+        "demo",
+        "scenarios.yml",
+        tmp_path / "dispatch-ok",
+        "tok",
+        include_workflow_dispatch=True,
+        json_fetcher=dispatch_only_fetch,
+        zip_fetcher=lambda *_args: dispatch_archive,
+    )
+    assert loaded_dispatch["runs"] == [dispatch_run_id]
+
+    pr_only_fetch = make_fetcher(
+        [{"id": 60, "event": "pull_request", "head_branch": "feat/y"}],
+        {60: [{"id": 600, "name": "livingproof-results-pr", "expired": False}]},
+    )
+    with pytest.raises(FileNotFoundError) as dispatch_only_exc:
+        adapter.load_workflow_artifact(
+            "Living-Proof-Labs",
+            "demo",
+            "scenarios.yml",
+            tmp_path / "dispatch-only-empty",
+            "tok",
+            include_workflow_dispatch=True,
+            json_fetcher=pr_only_fetch,
+            zip_fetcher=lambda *_args: pr_archive,
+        )
+    assert "--include-pull-requests" in str(dispatch_only_exc.value)
+    assert "--include-workflow-dispatch" not in str(dispatch_only_exc.value)
+
+    empty_fetch = make_fetcher([], {})
+    with pytest.raises(
+        FileNotFoundError,
+        match="No active artifacts found for workflow 'scenarios.yml' in Living-Proof-Labs/demo.",
+    ):
+        adapter.load_workflow_artifact(
+            "Living-Proof-Labs",
+            "demo",
+            "scenarios.yml",
+            tmp_path / "both-empty",
+            "tok",
+            include_pull_requests=True,
+            include_workflow_dispatch=True,
+            json_fetcher=empty_fetch,
+            zip_fetcher=lambda *_args: pr_archive,
+        )

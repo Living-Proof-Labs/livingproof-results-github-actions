@@ -73,3 +73,22 @@ def test_manual_builds_in_verify_on_pull_requests_and_the_merge_queue() -> None:
     assert required and "manual" in [n.strip() for n in required[1].split(",")]
     manual = (WORKFLOWS / "manual.yml").read_text()
     assert re.search(r"^  workflow_call:", _block(manual, "on:", ""), re.MULTILINE)
+
+
+def test_pages_deploys_use_shared_action_and_attempt_scoped_artifacts() -> None:
+    expected_name = "github-pages-${{ github.run_attempt }}"
+    shared_deploy = "Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@"
+    shared_previews = (
+        "Living-Proof-Labs/living-proof-labs.github.io/.github/workflows/publish-pr-previews.yml@"
+    )
+    previews = (WORKFLOWS / "manual-previews.yml").read_text()
+    assert not re.search(r"uses:\s+actions/deploy-pages@", previews)
+    assert not re.search(r"uses:\s+actions/upload-pages-artifact@", previews)
+    previews_pin = re.search(rf"{re.escape(shared_previews)}([0-9a-f]{{40}})\b", previews)
+    assert previews_pin is not None
+    release = (WORKFLOWS / "release.yml").read_text()
+    assert not re.search(r"uses:\s+actions/deploy-pages@", release)
+    assert not re.search(r"uses:\s+actions/upload-pages-artifact@", release)
+    assert f"{shared_deploy}{previews_pin[1]}" in release
+    assert f"artifact-name: {expected_name}" in release
+    assert f"artifact_name: {expected_name}" in release

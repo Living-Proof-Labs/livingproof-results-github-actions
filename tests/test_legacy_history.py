@@ -219,3 +219,35 @@ def test_explicit_legacy_artifact_load_stays_strict(tmp_path):
             fetcher=lambda *_: zip_tree(LEGACY),
         )
     assert not out.exists()
+
+
+def test_legacy_dispatch_is_excluded_by_default_and_strict_when_requested(tmp_path, monkeypatch):
+    current_id, current_zip, _ = _make_archive(tmp_path, "current")
+    downloaded = _configure(
+        monkeypatch,
+        runs=[
+            {"id": 102, "event": "push", "head_branch": "trunk"},
+            {
+                "id": 101,
+                "event": "workflow_dispatch",
+                "head_branch": "preview",
+                "head_repository": {"full_name": REPO},
+            },
+        ],
+        archives={
+            "102": (f"livingproof-results-{current_id}-r1", current_zip),
+            "101": (f"livingproof-results-{LEGACY_ID}-r1", zip_tree(LEGACY)),
+        },
+    )
+    default = _load_cli(tmp_path / "default")
+    assert default.exit_code == 0, default.output
+    assert downloaded == ["102"]
+    assert json.loads(default.stdout)["runs"] == [current_id]
+
+    downloaded.clear()
+    opted_in = _load_cli(tmp_path / "opted-in", "--include-workflow-dispatch")
+    assert downloaded == ["102", "101"]
+    assert opted_in.exit_code == 1, opted_in.output
+    assert "size_bytes" in opted_in.stderr
+    assert "Omitted" not in opted_in.stderr
+    assert not (tmp_path / "opted-in" / "history").exists()

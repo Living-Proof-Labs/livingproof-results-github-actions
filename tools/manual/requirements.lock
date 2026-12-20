@@ -29,13 +29,13 @@ jsonschema-specifications==2025.9.1 \
     --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe \
     --hash=sha256:b540987f239e745613c7a9176f3edb72b832a4ac465cf02712288397832b5e8d
     # via jsonschema
-livingproof-reporter==5.5.0 \
-    --hash=sha256:bbfb51955218c42cc311816d58defd6d30eb2664b717e6cb0c3830f627b7b7df \
-    --hash=sha256:f347f0510c72f2e41b02da5f3fa3ae6b5bffe8aa337be9d76456ae4b082d5f52
+livingproof-reporter==5.12.2 \
+    --hash=sha256:9cf84fabeab922bda9f720587f1127248b7a669f65ec3e253b5855497ec3d5e8 \
+    --hash=sha256:d54f90d2c10d8157d48fe04f5504e44bc099112a99db55eec4e9714608b8503f
     # via -r tools/manual/requirements.in
-livingproof-results==4.4.0 \
-    --hash=sha256:358d8d85549212347f95012cd27059dd0d5f3264755870e9d792d32bfc6f3c8d \
-    --hash=sha256:48388fb8dad564f27055105ad249d295b03c613ca42c59c6246e2861dbe63c25
+livingproof-results==4.9.0 \
+    --hash=sha256:7fcbc66a750ab9b8b1733bf9d0a1b91173344602e24a065300fc8020c5115238 \
+    --hash=sha256:f6ef6269f311801277a91420c7be0acae654b33e1deefe4e44d6621a9c251ef6
     # via livingproof-reporter
 markdown==3.11.4 \
     --hash=sha256:2e30b19cead1968f391206e184ca67dfe6805c2eb8f383fb07b4dc90f8288075 \
