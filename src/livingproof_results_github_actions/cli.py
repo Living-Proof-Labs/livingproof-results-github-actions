@@ -258,6 +258,7 @@ def load_command(
                 include_pull_requests=include_pull_requests,
                 include_workflow_dispatch=include_workflow_dispatch,
                 limit=limit,
+                notify_legacy=lambda message: click.echo(message, err=True),
             )
         else:
             result = adapter.load_artifact(target, output_dir, token)
