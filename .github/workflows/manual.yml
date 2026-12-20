@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/build-manual@0167a2cd0b1baef5775c319c4adcdac1af515954 # v2.6.0
+      - uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/build-manual@a8a5f41124b2ed115915e4562608fa6f2199bf77 # v2.7.0
         env:
           GH_TOKEN: ${{ github.token }}
           LIVINGPROOF_HOSTED_REPORTS: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && '1' || '' }}
