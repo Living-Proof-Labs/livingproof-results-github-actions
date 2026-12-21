@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+# Thin composite Action that prepares a verified multi-run Results history
+# folder from completed default-branch workflow artifacts (with optional
+# current-results merging, fallback-results, and higher-revision overlay).
+# All logic lives in the tested livingproof-results-github-actions package.
+name: Prepare Living Proof Labs results history
+description: >-
+  Load completed default-branch Results history (up to 20 runs), optionally
+  merge the current run or fall back when no history exists yet, overlay
+  trusted higher-revision (r2+) Results artifacts, and rebuild index.json.
+
+inputs:
+  output:
+    description: New output directory for the prepared canonical Results folder.
+    required: true
+  repo:
+    description: GitHub repository (owner/name) owning the saved Results artifacts.
+    required: false
+    default: ${{ github.repository }}
+  fallback-results:
+    description: >-
+      Optional saved Results directory used only when no default-branch history
+      exists yet (for example a pull request in a new repository). Empty or
+      non-existent paths count as no fallback.
+    required: false
+    default: ''
+  current-results:
+    description: >-
+      Optional saved Results directory that this workflow run just saved. Merged
+      into completed default-branch history (winning on repeated run IDs) or
+      used alone when no history exists yet. Never modified. A path that does
+      not exist or holds no saved runs fails the step.
+    required: false
+    default: ''
+  history-workflow:
+    description: Workflow filename whose saved Results artifacts form the history.
+    required: false
+    default: 'verify-and-report.yml'
+  results-prefix:
+    description: Artifact name prefix of saved Results artifacts in the history.
+    required: false
+    default: 'livingproof-results-'
+  limit:
+    description: Maximum number of recent distinct runs in the history (1-20).
+    required: false
+    default: '20'
+  revision-workflow:
+    description: >-
+      Optional workflow file path (for example .github/workflows/revision.yml)
+      trusted to publish higher-revision (r2+) Results artifacts on the default
+      branch. Leave empty to skip external revision overlay.
+    required: false
+    default: ''
+  revision-events:
+    description: >-
+      Whitespace- or comma-separated workflow events accepted for
+      revision-workflow (defaults to workflow_dispatch).
+    required: false
+    default: 'workflow_dispatch'
+  paired-artifact-prefix:
+    description: >-
+      Optional companion artifact name prefix required alongside each overlaid
+      r2+ artifact on the same workflow run. Leave empty for standalone r2+
+      Results artifacts.
+    required: false
+    default: ''
+  github-token:
+    description: GitHub token with actions:read for loading saved Results and revisions.
+    required: false
+    default: ${{ github.token }}
+  artifact-name:
+    description: Optional artifact name to upload the prepared Results history.
+    required: false
+    default: ''
+
+outputs:
+  runs:
+    description: Number of runs in the prepared Results history.
+    value: ${{ steps.prepare.outputs.runs }}
+  source:
+    description: >-
+      'default-branch-history', 'current-results' when current-results was used
+      alone because no default-branch history exists yet, or 'fallback-results'
+      when the fallback was used.
+    value: ${{ steps.prepare.outputs.source }}
+  overlaid:
+    description: Number of runs superseded by a trusted higher revision (r2+).
+    value: ${{ steps.prepare.outputs.overlaid }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check for preinstalled uv
+      id: check_uv
+      shell: bash
+      run: |
+        if command -v uv >/dev/null 2>&1; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "present=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up uv
+      if: steps.check_uv.outputs.present != 'true'
+      uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+
+    - name: Prepare multi-run Results history
+      id: prepare
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_REPO: ${{ inputs.repo }}
+        INPUT_FALLBACK_RESULTS: ${{ inputs.fallback-results }}
+        INPUT_CURRENT_RESULTS: ${{ inputs.current-results }}
+        INPUT_HISTORY_WORKFLOW: ${{ inputs.history-workflow }}
+        INPUT_RESULTS_PREFIX: ${{ inputs.results-prefix }}
+        INPUT_LIMIT: ${{ inputs.limit }}
+        INPUT_REVISION_WORKFLOW: ${{ inputs.revision-workflow }}
+        INPUT_REVISION_EVENTS: ${{ inputs.revision-events }}
+        INPUT_PAIRED_ARTIFACT_PREFIX: ${{ inputs.paired-artifact-prefix }}
+      run: |
+        set -euo pipefail
+        args=(
+          --repo "$INPUT_REPO"
+          --output "$INPUT_OUTPUT"
+          --history-workflow "$INPUT_HISTORY_WORKFLOW"
+          --results-prefix "$INPUT_RESULTS_PREFIX"
+          --limit "$INPUT_LIMIT"
+          --github-output "$GITHUB_OUTPUT"
+        )
+        if [ -n "$INPUT_FALLBACK_RESULTS" ]; then
+          args+=(--fallback-results "$INPUT_FALLBACK_RESULTS")
+        fi
+        if [ -n "$INPUT_CURRENT_RESULTS" ]; then
+          args+=(--current-results "$INPUT_CURRENT_RESULTS")
+        fi
+        if [ -n "$INPUT_REVISION_WORKFLOW" ]; then
+          args+=(--revision-workflow "$INPUT_REVISION_WORKFLOW")
+          # Split whitespace- or comma-separated event names into repeated flags.
+          IFS=$', \t\r\n' read -r -a events <<< "$INPUT_REVISION_EVENTS"
+          for event in "${events[@]}"; do
+            if [ -n "$event" ]; then
+              args+=(--revision-event "$event")
+            fi
+          done
+        fi
+        if [ -n "$INPUT_PAIRED_ARTIFACT_PREFIX" ]; then
+          args+=(--paired-artifact-prefix "$INPUT_PAIRED_ARTIFACT_PREFIX")
+        fi
+        UV_PROJECT_ENVIRONMENT="${RUNNER_TEMP}/livingproof-results-github-actions-history-venv" \
+          uv run --frozen --no-dev --project "$GITHUB_ACTION_PATH/.." -- \
+          livingproof-results-github-actions prepare-history "${args[@]}"
+
+    - name: Upload prepared Results history
+      if: inputs.artifact-name != ''
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ inputs.output }}
+        include-hidden-files: true
+        if-no-files-found: error

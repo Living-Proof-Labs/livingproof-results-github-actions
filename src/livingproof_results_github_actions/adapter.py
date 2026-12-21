@@ -669,6 +669,7 @@ def _safe_archive_parts(name: str, info: zipfile.ZipInfo) -> tuple[str, ...]:
     parts = tuple(name.split("/"))
     if (
         "\\" in name
+        or ":" in name
         or any(part in ("", ".", "..") for part in parts)
         or stat.S_ISLNK(info.external_attr >> 16)
     ):

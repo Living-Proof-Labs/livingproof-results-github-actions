@@ -20,6 +20,7 @@ livingproof-results-github-actions list owner/repo --workflow verify.yml --prefi
 livingproof-results-github-actions load owner/repo --workflow verify.yml --prefix livingproof-results- --output results
 livingproof-results-github-actions load owner/repo --workflow verify.yml --prefix livingproof-results- --include-pull-requests --output results
 livingproof-results-github-actions load owner/repo --workflow scenarios.yml --prefix livingproof-results- --include-workflow-dispatch --output results
+livingproof-results-github-actions prepare-history --repo owner/repo --output history --json
 ```
 
 Every command is documented on [Commands](../commands.md), the adapter contract
