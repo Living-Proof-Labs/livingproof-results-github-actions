@@ -122,31 +122,31 @@ runs:
       run: |
         set -euo pipefail
         args=(
-          --repo "$INPUT_REPO"
-          --output "$INPUT_OUTPUT"
-          --history-workflow "$INPUT_HISTORY_WORKFLOW"
-          --results-prefix "$INPUT_RESULTS_PREFIX"
-          --limit "$INPUT_LIMIT"
-          --github-output "$GITHUB_OUTPUT"
+          --repo="$INPUT_REPO"
+          --output="$INPUT_OUTPUT"
+          --history-workflow="$INPUT_HISTORY_WORKFLOW"
+          --results-prefix="$INPUT_RESULTS_PREFIX"
+          --limit="$INPUT_LIMIT"
+          --github-output="$GITHUB_OUTPUT"
         )
         if [ -n "$INPUT_FALLBACK_RESULTS" ]; then
-          args+=(--fallback-results "$INPUT_FALLBACK_RESULTS")
+          args+=(--fallback-results="$INPUT_FALLBACK_RESULTS")
         fi
         if [ -n "$INPUT_CURRENT_RESULTS" ]; then
-          args+=(--current-results "$INPUT_CURRENT_RESULTS")
+          args+=(--current-results="$INPUT_CURRENT_RESULTS")
         fi
         if [ -n "$INPUT_REVISION_WORKFLOW" ]; then
-          args+=(--revision-workflow "$INPUT_REVISION_WORKFLOW")
-          # Split whitespace- or comma-separated event names into repeated flags.
-          IFS=$', \t\r\n' read -r -a events <<< "$INPUT_REVISION_EVENTS"
+          args+=(--revision-workflow="$INPUT_REVISION_WORKFLOW")
+          # Split whitespace-, newline-, or comma-separated event names into repeated flags.
+          IFS=$', \t\r\n' read -r -d '' -a events < <(printf '%s' "$INPUT_REVISION_EVENTS") || true
           for event in "${events[@]}"; do
             if [ -n "$event" ]; then
-              args+=(--revision-event "$event")
+              args+=(--revision-event="$event")
             fi
           done
         fi
         if [ -n "$INPUT_PAIRED_ARTIFACT_PREFIX" ]; then
-          args+=(--paired-artifact-prefix "$INPUT_PAIRED_ARTIFACT_PREFIX")
+          args+=(--paired-artifact-prefix="$INPUT_PAIRED_ARTIFACT_PREFIX")
         fi
         UV_PROJECT_ENVIRONMENT="${RUNNER_TEMP}/livingproof-results-github-actions-history-venv" \
           uv run --frozen --no-dev --project "$GITHUB_ACTION_PATH/.." -- \

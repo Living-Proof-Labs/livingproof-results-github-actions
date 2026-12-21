@@ -5,8 +5,9 @@ Stores and retrieves Living Proof verification results as GitHub Actions artifac
 ## Scope
 
 Stage canonical `runs/<id>/` folders into GitHub Actions artifacts, list workflow
-and repository artifacts, and load selected artifacts back into the standard
-Results layout.
+and repository artifacts, load selected artifacts back into the standard
+Results layout, and prepare capped default-branch histories with optional
+higher-revision overlay (`prepare-history`).
 
 ## First useful action
 

@@ -24,7 +24,7 @@ def test_livingproof_discovers_the_command_under_livingproof_commands():
     assert command is results_github_actions
     res = CliRunner().invoke(command, ["--help"])
     assert res.exit_code == 0, res.output
-    for name in ("list", "stage", "load"):
+    for name in ("list", "stage", "load", "prepare-history"):
         assert name in res.output
 
 

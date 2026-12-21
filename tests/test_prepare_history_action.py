@@ -88,8 +88,8 @@ def test_prepare_history_action_uses_isolated_frozen_lock(tmp_path):
     assert f"ENV={expected_venv}" in log
     assert f"ARGS=run --frozen --no-dev --project {ACTION.parent}/.. --" in log
     assert "livingproof-results-github-actions prepare-history" in log
-    assert "--repo Living-Proof-Labs/demo" in log
-    assert "--github-output" in log
+    assert "--repo=Living-Proof-Labs/demo" in log
+    assert "--github-output=" in log
     assert "--current-results" not in log
     assert "--fallback-results" not in log
     assert "--revision-workflow" not in log
@@ -109,11 +109,40 @@ def test_prepare_history_action_forwards_optional_flags(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     log = proc.command_log  # type: ignore[attr-defined]
-    assert "--fallback-results fb" in log
-    assert "--current-results curr" in log
-    assert "--revision-workflow .github/workflows/revision.yml" in log
-    assert "--revision-event workflow_dispatch --revision-event push" in log
-    assert "--paired-artifact-prefix paired-" in log
+    assert "--fallback-results=fb" in log
+    assert "--current-results=curr" in log
+    assert "--revision-workflow=.github/workflows/revision.yml" in log
+    assert "--revision-event=workflow_dispatch --revision-event=push" in log
+    assert "--paired-artifact-prefix=paired-" in log
+
+
+def test_prepare_history_action_parses_multiline_revision_events(tmp_path):
+    proc = _run_prepare(
+        tmp_path,
+        {
+            "INPUT_REVISION_WORKFLOW": ".github/workflows/revision.yml",
+            "INPUT_REVISION_EVENTS": "workflow_dispatch\n  push,\n\tschedule\n",
+        },
+    )
+    assert proc.returncode == 0, proc.stderr
+    log = proc.command_log  # type: ignore[attr-defined]
+    assert (
+        "--revision-event=workflow_dispatch --revision-event=push --revision-event=schedule" in log
+    )
+
+
+def test_prepare_history_action_ignores_blank_revision_events(tmp_path):
+    proc = _run_prepare(
+        tmp_path,
+        {
+            "INPUT_REVISION_WORKFLOW": ".github/workflows/revision.yml",
+            "INPUT_REVISION_EVENTS": "  , \n\t ",
+        },
+    )
+    assert proc.returncode == 0, proc.stderr
+    log = proc.command_log  # type: ignore[attr-defined]
+    assert "--revision-workflow=.github/workflows/revision.yml" in log
+    assert "--revision-event" not in log
 
 
 def test_prepare_history_action_pins_upload_and_never_interpolates_token():

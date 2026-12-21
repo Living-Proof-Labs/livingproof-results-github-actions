@@ -331,31 +331,82 @@ def select_history_results(
     ) from missing
 
 
+def _normalize_events(
+    events: Sequence[str], *, param_name: str = "revision_events"
+) -> tuple[str, ...]:
+    if isinstance(events, (str, bytes)):
+        raise HistoryPreparationError(
+            f"{param_name} must be a sequence of event names, not a string."
+        )
+    normalized = tuple(events)
+    if not normalized or any(not isinstance(e, str) or not e.strip() for e in normalized):
+        raise HistoryPreparationError(f"{param_name} must include at least one non-empty event.")
+    return normalized
+
+
+def _dedupe_artifacts(artifacts: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate raw artifact records by positive ID, preferring non-expired entries."""
+    by_id: dict[int, int] = {}
+    result: list[dict[str, Any]] = []
+    for artifact in artifacts:
+        raw_id = artifact.get("id")
+        if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id >= 1:
+            idx = by_id.get(raw_id)
+            if idx is None:
+                by_id[raw_id] = len(result)
+                result.append(artifact)
+            elif result[idx].get("expired") and not artifact.get("expired"):
+                result[idx] = artifact
+        else:
+            result.append(artifact)
+    return result
+
+
 def list_repository_artifacts(
     owner: str,
     repo: str,
     token: str,
     *,
     name: str | None = None,
+    max_pages: int | None = None,
     json_fetcher: JsonFetcher | None = None,
 ) -> list[dict[str, Any]]:
-    """List raw GitHub Actions artifact records, preserving ``digest`` and ``workflow_run``."""
+    """List raw GitHub Actions artifact records, preserving ``digest`` and ``workflow_run``.
+
+    Paginates until GitHub returns a partial page so retained revision artifacts
+    past 3,000 entries are never silently omitted. If ``max_pages`` is set and
+    more pages remain, raises :class:`HistoryPreparationError` instead of
+    returning a truncated list.
+    """
     from urllib.parse import quote
 
+    if max_pages is not None and (isinstance(max_pages, bool) or max_pages < 1):
+        raise HistoryPreparationError(f"max_pages must be a positive integer, got {max_pages!r}.")
     fetch = json_fetcher or adapter._github_get_json
     artifacts: list[dict[str, Any]] = []
-    for page_num in range(1, adapter._MAX_RUN_PAGES + 1):
+    page_num = 1
+    while True:
         url = (
             f"https://api.github.com/repos/{owner}/{repo}/actions/artifacts"
             f"?per_page={MAX_PAGE_LIMIT}&page={page_num}"
         )
         if name:
             url += f"&name={quote(name, safe='')}"
-        batch = fetch(url, token).get("artifacts", [])
+        payload = fetch(url, token)
+        batch = payload.get("artifacts", [])
         artifacts.extend(batch)
         if len(batch) < MAX_PAGE_LIMIT:
             break
-    return artifacts
+        if max_pages is not None and page_num >= max_pages:
+            total_count = payload.get("total_count")
+            if isinstance(total_count, int) and len(artifacts) >= total_count:
+                break
+            raise HistoryPreparationError(
+                f"Artifact listing for {owner}/{repo} exceeded max_pages={max_pages}; "
+                "refusing to return an incomplete candidate list."
+            )
+        page_num += 1
+    return _dedupe_artifacts(artifacts)
 
 
 def fetch_workflow_run(
@@ -381,12 +432,14 @@ def is_trusted_workflow_run(
     allowed_events: Sequence[str] = DEFAULT_REVISION_EVENTS,
 ) -> bool:
     """Return True when ``run`` succeeded on ``default_branch`` from ``workflow`` in ``repo``."""
+    events = _normalize_events(allowed_events, param_name="allowed_events")
+    if not isinstance(run, dict):
+        return False
     head_repo = run.get("head_repository")
     head_full_name = head_repo.get("full_name", "") if isinstance(head_repo, dict) else ""
     return (
-        isinstance(run, dict)
-        and run.get("path") == workflow
-        and run.get("event") in allowed_events
+        run.get("path") == workflow
+        and run.get("event") in events
         and run.get("head_branch") == default_branch
         and isinstance(head_full_name, str)
         and head_full_name.casefold() == repo.casefold()
@@ -469,20 +522,19 @@ def find_revision_candidates(
     workflow = revision_workflow.strip()
     if not workflow:
         raise HistoryPreparationError("revision_workflow cannot be empty.")
-    events = tuple(revision_events)
-    if not events:
-        raise HistoryPreparationError("revision_events must include at least one allowed event.")
+    events = _normalize_events(revision_events, param_name="revision_events")
     owner, name = adapter.parse_owner_repo(repo)
     fetch_run = run_fetcher or fetch_workflow_run
     run_cache = _run_cache if _run_cache is not None else {}
+    deduped = _dedupe_artifacts(artifacts)
     paired = (
         _paired_map
         if _paired_map is not None
-        else (_pair_artifacts_by_run_and_name(artifacts) if paired_artifact_prefix else {})
+        else (_pair_artifacts_by_run_and_name(deduped) if paired_artifact_prefix else {})
     )
     pattern = re.compile(rf"{re.escape(artifact_prefix)}{re.escape(run_id)}-r([1-9][0-9]*)")
     found: list[tuple[int, dict[str, Any], dict[str, Any] | None]] = []
-    for artifact in artifacts:
+    for artifact in deduped:
         art_name = artifact.get("name")
         workflow_run = artifact.get("workflow_run")
         if not isinstance(art_name, str) or not isinstance(workflow_run, dict):
@@ -491,7 +543,7 @@ def find_revision_candidates(
         if not match:
             continue
         rank = int(match.group(1))
-        if rank < 2:
+        if rank < 2 or artifact.get("expired"):
             continue
         wf_run_id = workflow_run.get("id")
         if not isinstance(wf_run_id, int) or isinstance(wf_run_id, bool):
@@ -505,8 +557,6 @@ def find_revision_candidates(
             default_branch=default_branch,
             allowed_events=events,
         ):
-            continue
-        if artifact.get("expired"):
             continue
         paired_artifact: dict[str, Any] | None = None
         if paired_artifact_prefix:
@@ -547,7 +597,11 @@ def overlay_revisions(
     freshly rebuilt ``index.json``.
     """
     owner, name = adapter.parse_owner_repo(repo)
-    if output_dir.exists() or output_dir.resolve().is_relative_to(results_dir.resolve()):
+    if (
+        output_dir.exists()
+        or output_dir.is_symlink()
+        or output_dir.resolve().is_relative_to(results_dir.resolve())
+    ):
         raise HistoryPreparationError(
             "Use a new output directory outside the input results directory."
         )
@@ -556,9 +610,11 @@ def overlay_revisions(
         raise HistoryPreparationError("No saved runs found in the input results directory.")
 
     workflow = revision_workflow.strip()
-    events = tuple(revision_events)
-    if workflow and not events:
-        raise HistoryPreparationError("revision_events must include at least one allowed event.")
+    if not workflow and paired_artifact_prefix.strip():
+        raise HistoryPreparationError(
+            "paired_artifact_prefix requires revision_workflow to be set."
+        )
+    events = _normalize_events(revision_events, param_name="revision_events") if workflow else ()
 
     active_branch = default_branch
     cached_artifacts: list[dict[str, Any]] = []
@@ -566,10 +622,10 @@ def overlay_revisions(
         if active_branch is None:
             active_branch = adapter.resolve_default_branch(owner, name, token)
         if artifacts is not None:
-            cached_artifacts = list(artifacts)
+            cached_artifacts = _dedupe_artifacts(artifacts)
         else:
             lister = artifact_lister or list_repository_artifacts
-            cached_artifacts = list(lister(owner, name, token))
+            cached_artifacts = _dedupe_artifacts(lister(owner, name, token))
 
     paired_map = (
         _pair_artifacts_by_run_and_name(cached_artifacts)
@@ -582,10 +638,10 @@ def overlay_revisions(
     overlaid: list[str] = []
     baseline_only: list[str] = []
     selected_folders: list[Path] = []
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="livingproof-overlay-") as tmp_root:
         downloads = Path(tmp_root) / "downloads"
         downloads.mkdir()
+        download_index = 0
 
         for run_id in ids:
             baseline_dir = results_dir / "runs" / run_id
@@ -616,7 +672,8 @@ def overlay_revisions(
                 artifact_id = _parse_positive_artifact_id(artifact)
                 archive_bytes = fetch_zip(owner, name, str(artifact_id), token)
                 _verify_archive_digest(archive_bytes, artifact)
-                extract_dir = downloads / f"{run_id}-r{rank}-{artifact_id}"
+                extract_dir = downloads / f"{download_index}-{run_id}-r{rank}-{artifact_id}"
+                download_index += 1
                 folders = adapter._extract_run_folders(archive_bytes, extract_dir)
                 if len(folders) != 1 or folders[0].name != run_id:
                     raise HistoryPreparationError(
@@ -653,6 +710,7 @@ def overlay_revisions(
                 selected_folders.append(winner_dir)
                 overlaid.append(run_id)
 
+        output_dir.parent.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=f".{output_dir.name}.tmp-"))
         try:
             adapter._save_all_or_none(staging, selected_folders)
@@ -692,7 +750,7 @@ def prepare_history(
     valid_limit = _validate_limit(limit)
     owner, name = adapter.parse_owner_repo(repo)
     resolved_output = output.resolve()
-    if output.exists():
+    if output.exists() or output.is_symlink():
         raise HistoryPreparationError(
             f"Output directory {str(output)!r} already exists. Choose a new directory path."
         )

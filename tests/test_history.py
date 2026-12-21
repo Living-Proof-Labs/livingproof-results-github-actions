@@ -318,18 +318,40 @@ def test_select_history_results_rejects_missing_current_and_bad_limits(tmp_path)
             )
 
 
-def test_list_repository_artifacts_paginates_and_quotes_name():
+def test_list_repository_artifacts_paginates_past_30_pages_and_dedupes():
+    from urllib.parse import parse_qs, urlsplit
+
     seen_urls: list[str] = []
 
     def fetch(url: str, _token: str) -> dict[str, Any]:
         seen_urls.append(url)
-        if "page=1" in url:
-            return {"artifacts": [{"id": i} for i in range(100)]}
-        return {"artifacts": [{"id": 100}]}
+        page = int(parse_qs(urlsplit(url).query)["page"][0])
+        if page <= 31:
+            return {"artifacts": [{"id": page * 1000 + i, "expired": False} for i in range(100)]}
+        # Duplicate artifact ID shifted across pages; non-expired copy must win.
+        return {
+            "artifacts": [
+                {"id": 1000, "expired": True},
+                {"id": 99999, "expired": False},
+            ]
+        }
 
     items = history.list_repository_artifacts("o", "r", "t", name="a b/c", json_fetcher=fetch)
-    assert len(items) == 101
+    assert len(seen_urls) == 32
+    assert len(items) == 3101
     assert "name=a%20b%2Fc" in seen_urls[0]
+    assert next(item for item in items if item["id"] == 1000)["expired"] is False
+
+
+def test_list_repository_artifacts_respects_max_pages_and_refuses_truncation():
+    def full_page(url: str, _token: str) -> dict[str, Any]:
+        return {"total_count": 250, "artifacts": [{"id": i} for i in range(100)]}
+
+    with pytest.raises(history.HistoryPreparationError, match="exceeded max_pages=1"):
+        history.list_repository_artifacts("o", "r", "t", max_pages=1, json_fetcher=full_page)
+
+    with pytest.raises(history.HistoryPreparationError, match="max_pages"):
+        history.list_repository_artifacts("o", "r", "t", max_pages=0, json_fetcher=full_page)
 
 
 def test_is_trusted_workflow_run_checks_all_fields():
@@ -339,6 +361,20 @@ def test_is_trusted_workflow_run_checks_all_fields():
         workflow=".github/workflows/revision.yml",
         default_branch="main",
     )
+    assert not history.is_trusted_workflow_run(
+        None,  # type: ignore[arg-type]
+        repo="Living-Proof-Labs/Demo",
+        workflow=".github/workflows/revision.yml",
+        default_branch="main",
+    )
+    with pytest.raises(history.HistoryPreparationError, match="not a string"):
+        history.is_trusted_workflow_run(
+            _trusted_run(),
+            repo="Living-Proof-Labs/Demo",
+            workflow=".github/workflows/revision.yml",
+            default_branch="main",
+            allowed_events="workflow_dispatch",  # type: ignore[arg-type]
+        )
     for overrides in (
         {"workflow": ".github/workflows/other.yml"},
         {"event": "pull_request"},
@@ -629,4 +665,262 @@ def test_prepare_history_cli_json_and_github_output_never_logs_token(tmp_path, m
     assert payload["overlaid_runs"] == []
     assert payload["count"] == 1
     assert gh_out.read_text(encoding="utf-8") == "runs=1\nsource=current-results\noverlaid=0\n"
+    index = json.loads((output / "index.json").read_text(encoding="utf-8"))
+    assert index["source"] == {"kind": "github-actions-artifacts", "location": "o/r"}
+    assert index["limit"] == 20
+    assert index["more_available"] is False
+    assert_conforms(output)
+
+
+def test_find_revision_candidates_skips_expired_without_fetching_run():
+    run_id = "0193a8f0-0000-7000-8000-000000000001"
+    fetched: list[int] = []
+    found = history.find_revision_candidates(
+        run_id,
+        [
+            {
+                "id": 9,
+                "name": f"livingproof-results-{run_id}-r2",
+                "expired": True,
+                "workflow_run": {"id": 99},
+            }
+        ],
+        repo="o/r",
+        default_branch="main",
+        revision_workflow=".github/workflows/revision.yml",
+        run_fetcher=lambda _o, _r, rid, _t: fetched.append(rid) or _trusted_run(repo="o/r"),
+    )
+    assert found == []
+    assert fetched == []
+
+
+def test_overlay_revisions_guards_symlinks_paired_without_workflow_and_parent_mkdir(tmp_path):
+    store, id_a, folder_a1 = _make_run_store(tmp_path, "guard")
+    dangling = tmp_path / "dangling-out"
+    dangling.symlink_to(tmp_path / "does-not-exist")
+    with pytest.raises(history.HistoryPreparationError, match="already exists"):
+        history.prepare_history(dangling, repo="o/r")
+    with pytest.raises(history.HistoryPreparationError, match="new output directory"):
+        history.overlay_revisions(store, dangling, repo="o/r")
+
+    with pytest.raises(history.HistoryPreparationError, match="requires revision_workflow"):
+        history.overlay_revisions(
+            store, tmp_path / "out-paired", repo="o/r", paired_artifact_prefix="paired-"
+        )
+
+    pred_a1 = hashlib.sha256((folder_a1 / "run.json").read_bytes()).hexdigest()
+    store_a2, _, _ = _make_run_store(
+        tmp_path, "guard-r2", run_id=id_a, revision=2, predecessor_sha256=pred_a1
+    )
+    zip_a2 = _zip_store(store_a2)
+    nested_parent = tmp_path / "never-created"
+    with pytest.raises(history.HistoryPreparationError, match="digest"):
+        history.overlay_revisions(
+            store,
+            nested_parent / "out",
+            repo="o/r",
+            default_branch="main",
+            revision_workflow=".github/workflows/revision.yml",
+            artifacts=[
+                {
+                    "id": 401,
+                    "name": f"livingproof-results-{id_a}-r2",
+                    "digest": "sha256:" + "f" * 64,
+                    "expired": False,
+                    "workflow_run": {"id": 40},
+                }
+            ],
+            run_fetcher=lambda *_a: _trusted_run(repo="o/r"),
+            zip_fetcher=lambda *_a: zip_a2,
+        )
+    assert not nested_parent.exists()
+
+
+def test_overlay_revisions_rejects_mismatched_and_multi_run_archives_and_keeps_r3(tmp_path):
+    store_a1, id_a, folder_a1 = _make_run_store(tmp_path, "a1-m", revision=1)
+    pred_a1 = hashlib.sha256((folder_a1 / "run.json").read_bytes()).hexdigest()
+    store_a2, _, folder_a2 = _make_run_store(
+        tmp_path, "a2-m", run_id=id_a, revision=2, predecessor_sha256=pred_a1
+    )
+    pred_a2 = hashlib.sha256((folder_a2 / "run.json").read_bytes()).hexdigest()
+    store_a3, _, _ = _make_run_store(
+        tmp_path, "a3-m", run_id=id_a, revision=3, predecessor_sha256=pred_a2
+    )
+    store_other, id_other, _ = _make_run_store(tmp_path, "other-m")
+    zip_a2 = _zip_store(store_a2)
+
+    # Multi-run archive rejected
+    multi_buf = io.BytesIO()
+    with zipfile.ZipFile(multi_buf, "w") as archive:
+        for st in (store_a2, store_other):
+            for path in sorted(st.rglob("*")):
+                if path.is_file() and path.name != "index.json":
+                    archive.write(path, path.relative_to(st).as_posix())
+    with pytest.raises(history.HistoryPreparationError, match="must contain exactly"):
+        history.overlay_revisions(
+            store_a1,
+            tmp_path / "out-multi",
+            repo="o/r",
+            default_branch="main",
+            revision_workflow=".github/workflows/revision.yml",
+            artifacts=[
+                {
+                    "id": 501,
+                    "name": f"livingproof-results-{id_a}-r2",
+                    "expired": False,
+                    "workflow_run": {"id": 50},
+                }
+            ],
+            run_fetcher=lambda *_a: _trusted_run(repo="o/r"),
+            zip_fetcher=lambda *_a: multi_buf.getvalue(),
+        )
+
+    # Manifest revision disagrees with artifact name (r2 manifest advertised as r4)
+    with pytest.raises(history.HistoryPreparationError, match="does not match its manifest"):
+        history.overlay_revisions(
+            store_a1,
+            tmp_path / "out-rev-mismatch",
+            repo="o/r",
+            default_branch="main",
+            revision_workflow=".github/workflows/revision.yml",
+            artifacts=[
+                {
+                    "id": 502,
+                    "name": f"livingproof-results-{id_a}-r4",
+                    "expired": False,
+                    "workflow_run": {"id": 50},
+                }
+            ],
+            run_fetcher=lambda *_a: _trusted_run(repo="o/r"),
+            zip_fetcher=lambda *_a: zip_a2,
+        )
+
+    # Baseline r3 is preserved when only older r2 candidate exists
+    res = history.overlay_revisions(
+        store_a3,
+        tmp_path / "out-keep-r3",
+        repo="o/r",
+        default_branch="main",
+        revision_workflow=".github/workflows/revision.yml",
+        artifacts=[
+            {
+                "id": 503,
+                "name": f"livingproof-results-{id_a}-r2",
+                "expired": False,
+                "workflow_run": {"id": 50},
+            }
+        ],
+        run_fetcher=lambda *_a: _trusted_run(repo="o/r"),
+        zip_fetcher=lambda *_a: zip_a2,
+    )
+    assert res.overlaid_runs == []
+    assert res.baseline_runs == [id_a]
+    assert id_other != id_a
+
+
+def test_load_default_branch_history_zip_404_raises_download_error(tmp_path):
+    def json_fetcher(url: str, _token: str) -> dict[str, Any]:
+        if url.endswith("/repos/o/r"):
+            return {"default_branch": "main"}
+        if "/actions/workflows?" in url:
+            return {
+                "workflows": [
+                    {"id": 7, "name": "Verify", "path": ".github/workflows/verify-and-report.yml"}
+                ]
+            }
+        if "/workflows/7/runs?" in url:
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 1,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "event": "push",
+                        "head_branch": "main",
+                        "head_repository": {"full_name": "o/r"},
+                    }
+                ]
+            }
+        return {
+            "artifacts": [
+                {
+                    "id": 88,
+                    "name": "livingproof-results-0193a8f0-0000-7000-8000-000000000001-r1",
+                    "expired": False,
+                    "size_in_bytes": 100,
+                }
+            ]
+        }
+
+    def zip_404(*_a: str) -> bytes:
+        raise FileNotFoundError("gone")
+
+    with pytest.raises(history.HistoryDownloadError, match="artifact 88"):
+        history.load_default_branch_history(
+            "o/r",
+            tmp_path / "out",
+            token="t",
+            json_fetcher=json_fetcher,
+            zip_fetcher=zip_404,
+        )
+
+
+def test_prepare_history_cli_reports_error_on_missing_history(tmp_path, monkeypatch):
+    def missing_loader(*_a: Any, **_kw: Any) -> None:
+        raise FileNotFoundError("no prior history")
+
+    monkeypatch.setattr(history, "load_default_branch_history", missing_loader)
+    res = CliRunner().invoke(
+        results_github_actions,
+        [
+            "prepare-history",
+            "--repo",
+            "o/r",
+            "--output",
+            str(tmp_path / "missing-out"),
+        ],
+    )
+    assert res.exit_code != 0
+    assert "No default-branch Results history" in res.output
+
+
+def test_prepare_history_combines_current_results_and_revision_overlay(tmp_path):
+    current_store, curr_id, folder_c1 = _make_run_store(tmp_path, "curr-ov")
+    pred_c1 = hashlib.sha256((folder_c1 / "run.json").read_bytes()).hexdigest()
+    store_c2, _, _ = _make_run_store(
+        tmp_path,
+        "curr-ov-r2",
+        run_id=curr_id,
+        revision=2,
+        predecessor_sha256=pred_c1,
+        extra_evaluator="late-eval",
+    )
+    zip_c2 = _zip_store(store_c2)
+
+    def missing_loader(*_a: Any, **_kw: Any) -> None:
+        raise FileNotFoundError("first push")
+
+    output = tmp_path / "combined-out"
+    result = history.prepare_history(
+        output,
+        repo="o/r",
+        current_results=current_store,
+        default_branch="main",
+        revision_workflow=".github/workflows/revision.yml",
+        loader=missing_loader,
+        artifacts=[
+            {
+                "id": 601,
+                "name": f"livingproof-results-{curr_id}-r2",
+                "digest": _sha256_digest(zip_c2),
+                "expired": False,
+                "workflow_run": {"id": 60},
+            }
+        ],
+        run_fetcher=lambda *_a: _trusted_run(repo="o/r"),
+        zip_fetcher=lambda *_a: zip_c2,
+    )
+    assert result.source == history.CURRENT_RESULTS
+    assert result.overlaid_runs == [curr_id]
+    assert result.runs == [curr_id]
     assert_conforms(output)
