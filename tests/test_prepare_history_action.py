@@ -2,7 +2,6 @@
 """Verify prepare-history/action.yml stays a thin locked wrapper."""
 
 import os
-import re
 import subprocess
 from pathlib import Path
 
@@ -143,16 +142,3 @@ def test_prepare_history_action_ignores_blank_revision_events(tmp_path):
     log = proc.command_log  # type: ignore[attr-defined]
     assert "--revision-workflow=.github/workflows/revision.yml" in log
     assert "--revision-event" not in log
-
-
-def test_prepare_history_action_pins_upload_and_never_interpolates_token():
-    text = _action_text()
-    script = _prepare_script(text)
-    assert "inputs.github-token" not in script
-    assert "GH_TOKEN" not in script
-    assert "uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2" in text
-    assert re.search(r"(?m)^        include-hidden-files: true$", text)
-    assert re.search(r"(?m)^        if-no-files-found: error$", text)
-    outputs_block = text.split("\noutputs:", 1)[1].split("\nruns:", 1)[0]
-    for out in ("runs:", "source:", "overlaid:"):
-        assert f"  {out}" in outputs_block

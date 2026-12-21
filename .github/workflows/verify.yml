@@ -263,6 +263,59 @@ jobs:
             uv run --locked --no-sync --no-python-downloads livingproof-results-github-actions load "${{ github.repository }}#$ARTIFACT_ID" --output "$DIRECT"
             uv run --locked --no-sync --no-python-downloads livingproof-results verify "$DIRECT/runs/0193a8f0-0000-7000-8000-000000000001"
           done
+      - name: Create current-results fixture for prepare-history smoke
+        id: prepare_history_current
+        run: |
+          uv run --locked --no-sync --no-python-downloads python - <<'PY'
+          import os
+          from pathlib import Path
+          from livingproof_results import RunWriter, save_run
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "prepare-history-current"
+          src = root / "src"
+          evidence = root / "smoke.txt"
+          evidence.parent.mkdir(parents=True, exist_ok=True)
+          evidence.write_text("prepare-history action smoke\n", encoding="utf-8")
+          writer = RunWriter(src)
+          writer.add_file(
+              evidence,
+              "file",
+              title="Prepare-history smoke evidence",
+              description="Current run fixture for prepare-history composite action smoke.",
+              dest="media/smoke.txt",
+          )
+          writer.add_evaluator("smoke-eval", title="Smoke evaluator", version="1.0.0", verdict="PASS")
+          writer.finish(trial="prepare-history-smoke", verdict="PASS", provenance={"robot": {"name": "fixture-bot"}})
+          store = root / "store"
+          save_run(store, src)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"run-id={writer.id}\n")
+              out.write(f"store={store}\n")
+          PY
+      - name: Exercise prepare-history composite action end-to-end
+        id: prepare_history_smoke
+        uses: ./prepare-history
+        with:
+          output: ${{ runner.temp }}/prepare-history-smoke-out
+          history-workflow: history-regression.yml
+          current-results: ${{ steps.prepare_history_current.outputs.store }}
+          limit: '2'
+      - name: Verify prepare-history composite action outputs and canonical folder
+        env:
+          PREPARED_DIR: ${{ runner.temp }}/prepare-history-smoke-out
+          CURRENT_RUN_ID: ${{ steps.prepare_history_current.outputs.run-id }}
+          OUT_RUNS: ${{ steps.prepare_history_smoke.outputs.runs }}
+          OUT_SOURCE: ${{ steps.prepare_history_smoke.outputs.source }}
+          OUT_OVERLAID: ${{ steps.prepare_history_smoke.outputs.overlaid }}
+        run: |
+          test "$OUT_OVERLAID" = "0"
+          if [ "${{ github.repository }}" = "Living-Proof-Labs/livingproof-results-github-actions" ]; then
+            test "$OUT_SOURCE" = "default-branch-history"
+            test "$OUT_RUNS" = "2"
+          fi
+          test -f "$PREPARED_DIR/index.json"
+          test -f "$PREPARED_DIR/runs/$CURRENT_RUN_ID/run.json"
+          uv run --locked --no-sync --no-python-downloads livingproof-results verify "$PREPARED_DIR"
   verify-revision-history:
     needs: [verify]
     if: github.event.action != 'closed' && needs.verify.outputs.rev-a2-id != ''
