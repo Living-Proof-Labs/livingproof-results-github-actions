@@ -16,7 +16,7 @@ def test_help_lists_subcommands():
     runner = CliRunner()
     res = runner.invoke(results_github_actions, ["--help"])
     assert res.exit_code == 0
-    for name in ("list", "stage", "load"):
+    for name in ("list", "stage", "load", "prepare-history"):
         assert name in res.output
 
 

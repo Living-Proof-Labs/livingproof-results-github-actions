@@ -269,3 +269,142 @@ def load_command(
         click.echo(json.dumps(result, indent=2))
     else:
         click.echo(result["index"])
+
+
+@results_github_actions.command("prepare-history")
+@click.option(
+    "--repo",
+    required=True,
+    help="GitHub repository (owner/repo) owning the saved Results artifacts.",
+)
+@click.option(
+    "--output",
+    "output_dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    required=True,
+    help="New output directory for the prepared canonical Results folder.",
+)
+@click.option(
+    "--fallback-results",
+    default="",
+    help=(
+        "Optional saved Results directory used only when no default-branch history exists yet. "
+        "Empty or non-existent paths count as no fallback."
+    ),
+)
+@click.option(
+    "--current-results",
+    default="",
+    help=(
+        "Optional saved Results directory from the current run. Merged into completed "
+        "default-branch history (winning on repeated run IDs) or used alone when no history "
+        "exists yet. Fails if the path does not exist or holds no saved runs."
+    ),
+)
+@click.option(
+    "--history-workflow",
+    default="verify-and-report.yml",
+    show_default=True,
+    help="Workflow filename whose saved Results artifacts form the default-branch history.",
+)
+@click.option(
+    "--results-prefix",
+    default="livingproof-results-",
+    show_default=True,
+    help="Artifact name prefix of saved Results artifacts in the history.",
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(1, 20),
+    default=20,
+    show_default=True,
+    help="Maximum number of recent distinct runs to keep in the prepared history (1-20).",
+)
+@click.option(
+    "--revision-workflow",
+    default="",
+    help=(
+        "Optional workflow file path (for example .github/workflows/revision.yml) trusted "
+        "to publish higher-revision (r2+) Results artifacts on the default branch."
+    ),
+)
+@click.option(
+    "--revision-event",
+    "revision_events",
+    multiple=True,
+    help="Allowed workflow event for --revision-workflow (repeatable; defaults to workflow_dispatch).",
+)
+@click.option(
+    "--paired-artifact-prefix",
+    default="",
+    help=(
+        "Optional companion artifact prefix required alongside each overlaid r2+ artifact "
+        "on the same workflow run."
+    ),
+)
+@click.option(
+    "--github-output",
+    "github_output",
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=None,
+    help="Append runs=<count>, source=<source>, and overlaid=<count> to this output file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output result metadata as JSON.")
+def prepare_history_command(
+    repo: str,
+    output_dir: Path,
+    fallback_results: str,
+    current_results: str,
+    history_workflow: str,
+    results_prefix: str,
+    limit: int,
+    revision_workflow: str,
+    revision_events: tuple[str, ...],
+    paired_artifact_prefix: str,
+    github_output: Path | None,
+    as_json: bool,
+) -> None:
+    """Prepare a verified multi-run Results history with optional revision overlay.
+
+    Reads GH_TOKEN or GITHUB_TOKEN for GitHub Actions API calls and never logs it.
+
+    Example: results-github-actions prepare-history --repo owner/repo --output history
+    """
+    from livingproof_results_github_actions import history
+
+    token = _resolve_token()
+    fallback = Path(fallback_results) if fallback_results.strip() else None
+    current = Path(current_results) if current_results.strip() else None
+    events = revision_events or history.DEFAULT_REVISION_EVENTS
+    try:
+        result = history.prepare_history(
+            output_dir,
+            repo=repo,
+            token=token,
+            fallback_results=fallback,
+            current_results=current,
+            history_workflow=history_workflow,
+            results_prefix=results_prefix,
+            limit=limit,
+            revision_workflow=revision_workflow,
+            revision_events=events,
+            paired_artifact_prefix=paired_artifact_prefix,
+            notify_legacy=lambda message: click.echo(message, err=True),
+        )
+        if github_output is not None:
+            with github_output.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    f"runs={result.count}\n"
+                    f"source={result.source}\n"
+                    f"overlaid={len(result.overlaid_runs)}\n"
+                )
+    except (OSError, StoreUnavailableError, ValueError, TypeError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        click.echo(
+            f"Prepared history for {result.count} run(s) from {result.source} "
+            f"({len(result.overlaid_runs)} overlaid) at {output_dir}."
+        )
