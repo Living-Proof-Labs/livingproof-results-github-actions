@@ -23,6 +23,6 @@ jobs:
       actions: read
       pages: write
       id-token: write
-    uses: Living-Proof-Labs/living-proof-labs.github.io/.github/workflows/publish-pr-previews.yml@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
+    uses: Living-Proof-Labs/living-proof-labs.github.io/.github/workflows/publish-pr-previews.yml@d2f3e6b049be39ad72f373f4e5f4d05bea2d346d # v2.9.0
     with:
       preview-workflow: verify.yml
