@@ -592,6 +592,28 @@ def test_persistent_404_names_the_artifact_and_attempt_count(monkeypatch):
     assert "secret-tok" not in message
 
 
+def test_terminal_http_rate_context_is_numeric_and_redacted():
+    exc = HTTPError(
+        "https://api.github.com/x?token=never-log",
+        403,
+        "Forbidden",
+        {
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": "1234567890",
+            "Retry-After": "private-text",
+        },
+        None,
+    )
+    with pytest.raises(RuntimeError) as err:
+        adapter._raise_terminal_http(exc, exc.url)
+    message = str(err.value)
+    assert "HTTP 403" in message
+    assert "X-RateLimit-Remaining=0" in message
+    assert "X-RateLimit-Reset=1234567890" in message
+    assert "private-text" not in message
+    assert "never-log" not in message
+
+
 def test_http_403_fails_on_the_first_attempt_without_sleep(monkeypatch):
     calls: list[str] = []
 

@@ -354,6 +354,160 @@ def test_list_repository_artifacts_respects_max_pages_and_refuses_truncation():
         history.list_repository_artifacts("o", "r", "t", max_pages=0, json_fetcher=full_page)
 
 
+def test_list_revision_workflow_artifacts_scopes_complete_pages_and_preserves_trust():
+    from urllib.parse import parse_qs, urlsplit
+
+    run_id = "0193a8f0-0000-7000-8000-000000000001"
+    workflow = ".github/workflows/revision.yml"
+    repo = "Living-Proof-Labs/demo"
+    seen: list[str] = []
+    run_rows = [
+        {"id": 10, **_trusted_run(branch="stable")},
+        {"id": 11, **_trusted_run(branch="feature")},
+        {"id": 12, **_trusted_run(branch="stable", repo="fork/demo")},
+        {"id": 13, **_trusted_run(branch="stable", conclusion="failure")},
+        {"id": 14, **_trusted_run(branch="stable", workflow=".github/workflows/other.yml")},
+        {"id": 15, **_trusted_run(branch="stable", event="push")},
+    ]
+    run_rows += [{"id": i, **_trusted_run(branch="feature")} for i in range(100, 194)]
+    run_rows.append({"id": 20, **_trusted_run(branch="stable")})
+    raw_r2 = {
+        "id": 300,
+        "name": f"livingproof-results-{run_id}-r2",
+        "digest": "sha256:" + "1" * 64,
+        "workflow_run": {"id": 10, "head_branch": "stable"},
+        "expired": False,
+    }
+    raw_r3 = {
+        "id": 400,
+        "name": f"livingproof-results-{run_id}-r3",
+        "digest": "sha256:" + "2" * 64,
+        "workflow_run": {"id": 20, "head_branch": "stable"},
+        "expired": False,
+    }
+    wrong_pair = {
+        "id": 301,
+        "name": f"paired-{run_id}-r3",
+        "workflow_run": {"id": 10},
+        "expired": False,
+    }
+    r2_pair = {
+        "id": 302,
+        "name": f"paired-{run_id}-r2",
+        "workflow_run": {"id": 10},
+        "expired": False,
+    }
+    r3_pair = {
+        "id": 401,
+        "name": f"paired-{run_id}-r3",
+        "workflow_run": {"id": 20},
+        "expired": False,
+    }
+    rows = {
+        10: [{"id": i, "name": "unrelated", "workflow_run": {"id": 10}} for i in range(1000, 1100)]
+        + [raw_r2, wrong_pair, r2_pair],
+        20: [raw_r3, r3_pair],
+    }
+
+    def fetch(url: str, _token: str) -> dict[str, Any]:
+        seen.append(url)
+        parsed = urlsplit(url)
+        if parsed.path.endswith("/demo"):
+            return {"default_branch": "stable"}
+        assert not parsed.path.endswith("/actions/artifacts"), "repository-wide inventory"
+        page = int(parse_qs(parsed.query)["page"][0])
+        if parsed.path.endswith("/actions/workflows/revision.yml/runs"):
+            return {
+                "total_count": len(run_rows),
+                "workflow_runs": run_rows[(page - 1) * 100 : page * 100],
+            }
+        rid = int(parsed.path.split("/")[-2])
+        batch = rows[rid]
+        return {"total_count": len(batch), "artifacts": batch[(page - 1) * 100 : page * 100]}
+
+    found = history.list_revision_workflow_artifacts(
+        "Living-Proof-Labs", "demo", "token", revision_workflow=workflow, json_fetcher=fetch
+    )
+    assert len(seen) == 6
+    assert raw_r2 in found and raw_r3 in found
+    trusted = {row["id"]: row for row in run_rows}
+    revisions = history.find_revision_candidates(
+        run_id,
+        found,
+        repo=repo,
+        default_branch="stable",
+        revision_workflow=workflow,
+        paired_artifact_prefix="paired-",
+        run_fetcher=lambda _o, _r, rid, _t: trusted[rid],
+    )
+    assert [(rank, art["id"], pair["id"]) for rank, art, pair in revisions] == [
+        (2, 300, 302),
+        (3, 400, 401),
+    ]
+
+
+@pytest.mark.parametrize("problem", ["short", "count", "denied", "duplicate", "wrong_identity"])
+def test_list_revision_workflow_artifacts_refuses_incomplete_or_denied(problem):
+    def fetch(url: str, _token: str) -> dict[str, Any]:
+        if "/workflows/" in url:
+            return {
+                "total_count": 1,
+                "workflow_runs": [{"id": 10, **_trusted_run()}],
+            }
+        if "page=2" in url:
+            if problem == "denied":
+                raise RuntimeError("GitHub Actions API request failed with HTTP 403.")
+            return {
+                "total_count": 102 if problem == "count" else 101,
+                "artifacts": [
+                    {
+                        "id": 1 if problem == "duplicate" else 101,
+                        "workflow_run": {"id": 99 if problem == "wrong_identity" else 10},
+                    }
+                ],
+            }
+        rows = [{"id": i, "workflow_run": {"id": 10}} for i in range(1, 101)]
+        return {"total_count": 101, "artifacts": rows[:99] if problem == "short" else rows}
+
+    with pytest.raises((history.HistoryPreparationError, RuntimeError)):
+        history.list_revision_workflow_artifacts(
+            "Living-Proof-Labs",
+            "demo",
+            "token",
+            revision_workflow=".github/workflows/revision.yml",
+            default_branch="main",
+            json_fetcher=fetch,
+        )
+
+
+def test_list_revision_workflow_artifacts_distinguishes_empty_and_incomplete_runs():
+    workflow = ".github/workflows/revision.yml"
+
+    def fetch(_url: str, _token: str) -> dict[str, Any]:
+        return {"total_count": 0, "workflow_runs": []}
+
+    assert (
+        history.list_revision_workflow_artifacts(
+            "o",
+            "r",
+            "token",
+            revision_workflow=workflow,
+            default_branch="main",
+            json_fetcher=fetch,
+        )
+        == []
+    )
+    with pytest.raises(history.HistoryPreparationError, match="Incomplete"):
+        history.list_revision_workflow_artifacts(
+            "o",
+            "r",
+            "token",
+            revision_workflow=workflow,
+            default_branch="main",
+            json_fetcher=lambda *_a: {"total_count": 1, "workflow_runs": []},
+        )
+
+
 def test_is_trusted_workflow_run_checks_all_fields():
     assert history.is_trusted_workflow_run(
         _trusted_run(repo="living-proof-labs/demo"),
@@ -461,7 +615,10 @@ def test_find_revision_candidates_pairing_and_filtering():
         )
 
 
-def test_prepare_history_overlays_highest_revision_and_verifies_output(tmp_path):
+@pytest.mark.parametrize("provider", ["explicit", "scoped", "injected"])
+def test_prepare_history_overlays_highest_revision_and_verifies_output(
+    tmp_path, monkeypatch, provider
+):
     store_a1, id_a, folder_a1 = _make_run_store(tmp_path, "a-r1")
     time.sleep(0.01)
     store_b1, id_b, _ = _make_run_store(tmp_path, "b-r1")
@@ -509,17 +666,37 @@ def test_prepare_history_overlays_highest_revision_and_verifies_output(tmp_path)
     ]
     zips = {"201": zip_a2, "202": zip_a3}
     output = tmp_path / "prepared"
+    seen: list[str] = []
+
+    def scoped(_owner, _repo, _token, **kwargs):
+        assert kwargs["revision_workflow"] == ".github/workflows/revision.yml"
+        assert kwargs["default_branch"] == "main"
+        assert kwargs["revision_events"] == ("workflow_dispatch",)
+        seen.append("scoped")
+        return artifacts
+
+    def injected(_owner, _repo, _token):
+        seen.append("injected")
+        return artifacts
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("repository-wide artifact scan")
+
+    monkeypatch.setattr(history, "list_repository_artifacts", forbidden)
+    monkeypatch.setattr(history, "list_revision_workflow_artifacts", scoped)
     result = history.prepare_history(
         output,
         repo="Living-Proof-Labs/demo",
         default_branch="main",
         revision_workflow=".github/workflows/revision.yml",
         loader=loader,
-        artifacts=artifacts,
+        artifacts=artifacts if provider == "explicit" else None,
+        artifact_lister=injected if provider == "injected" else None,
         run_fetcher=lambda _o, _r, _rid, _t: _trusted_run(),
         zip_fetcher=lambda _o, _r, aid, _t: zips[aid],
         revision_validator=lambda base, winner: base.id == winner.id,
     )
+    assert seen == ([] if provider == "explicit" else [provider])
     assert result.source == history.DEFAULT_BRANCH_HISTORY
     assert result.runs == [id_a, id_b]
     assert result.overlaid_runs == [id_a]
