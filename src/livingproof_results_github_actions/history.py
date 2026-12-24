@@ -409,6 +409,108 @@ def list_repository_artifacts(
     return _dedupe_artifacts(artifacts)
 
 
+def _complete_pages(
+    url: str,
+    field: str,
+    token: str,
+    fetch: JsonFetcher,
+) -> list[dict[str, Any]]:
+    """Require complete, consistent GitHub run or artifact pages."""
+    items: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    expected: int | None = None
+    page = 1
+    while True:
+        payload = fetch(f"{url}?per_page={MAX_PAGE_LIMIT}&page={page}", token)
+        total = payload.get("total_count")
+        batch = payload.get(field)
+        if (
+            isinstance(total, bool)
+            or not isinstance(total, int)
+            or total < 0
+            or not isinstance(batch, list)
+            or len(batch) > MAX_PAGE_LIMIT
+            or (expected is not None and expected != total)
+        ):
+            raise HistoryPreparationError(f"Inconsistent GitHub {field} pagination.")
+        expected = total
+        for item in batch:
+            identity = item.get("id") if isinstance(item, dict) else None
+            if (
+                isinstance(identity, bool)
+                or not isinstance(identity, int)
+                or identity < 1
+                or identity in seen
+            ):
+                raise HistoryPreparationError(f"Invalid or duplicate GitHub {field} identity.")
+            seen.add(identity)
+            items.append(item)
+        if len(items) == expected:
+            return items
+        if len(items) > expected or len(batch) < MAX_PAGE_LIMIT:
+            raise HistoryPreparationError(f"Incomplete GitHub {field} enumeration.")
+        page += 1
+
+
+def list_revision_workflow_artifacts(
+    owner: str,
+    repo: str,
+    token: str,
+    *,
+    revision_workflow: str,
+    revision_events: Sequence[str] = DEFAULT_REVISION_EVENTS,
+    default_branch: str | None = None,
+    json_fetcher: JsonFetcher | None = None,
+) -> list[dict[str, Any]]:
+    """List raw artifacts of trusted revision producers, never the whole repository.
+
+    Page only the named workflow, then page artifacts of each successful trusted
+    run. Do not apply server-side search filters that can cap results at 1,000.
+    Retain raw artifact digests and workflow identities for independent overlay
+    checks. An unavailable or incomplete enumeration is an error, not empty
+    history.
+    """
+    from urllib.parse import quote
+
+    workflow = revision_workflow.strip()
+    prefix = ".github/workflows/"
+    filename = workflow.removeprefix(prefix)
+    if not workflow.startswith(prefix) or not filename or "/" in filename:
+        raise HistoryPreparationError("revision_workflow must be a workflow file path.")
+    events = _normalize_events(revision_events, param_name="revision_events")
+    fetch = json_fetcher or adapter._github_get_json
+    if default_branch is None:
+        default_branch = adapter.resolve_default_branch(owner, repo, token, json_fetcher=fetch)
+    root = f"https://api.github.com/repos/{owner}/{repo}/actions"
+    runs = _complete_pages(
+        f"{root}/workflows/{quote(filename, safe='')}/runs", "workflow_runs", token, fetch
+    )
+    artifacts: list[dict[str, Any]] = []
+    artifact_ids: set[int] = set()
+    for run in runs:
+        if not is_trusted_workflow_run(
+            run,
+            repo=f"{owner}/{repo}",
+            workflow=workflow,
+            default_branch=default_branch,
+            allowed_events=events,
+        ):
+            continue
+        run_id = run["id"]
+        for artifact in _complete_pages(
+            f"{root}/runs/{run_id}/artifacts", "artifacts", token, fetch
+        ):
+            workflow_run = artifact.get("workflow_run")
+            if not isinstance(workflow_run, dict) or workflow_run.get("id") != run_id:
+                raise HistoryPreparationError("Revision artifact workflow run identity mismatch.")
+            artifact_id = artifact["id"]
+            if artifact_id in artifact_ids:
+                raise HistoryPreparationError("Revision artifact appears under multiple runs.")
+            artifact_ids.add(artifact_id)
+            artifacts.append(artifact)
+    return artifacts
+
+
 def fetch_workflow_run(
     owner: str,
     repo: str,
@@ -623,9 +725,17 @@ def overlay_revisions(
             active_branch = adapter.resolve_default_branch(owner, name, token)
         if artifacts is not None:
             cached_artifacts = _dedupe_artifacts(artifacts)
+        elif artifact_lister is not None:
+            cached_artifacts = _dedupe_artifacts(artifact_lister(owner, name, token))
         else:
-            lister = artifact_lister or list_repository_artifacts
-            cached_artifacts = _dedupe_artifacts(lister(owner, name, token))
+            cached_artifacts = list_revision_workflow_artifacts(
+                owner,
+                name,
+                token,
+                revision_workflow=workflow,
+                revision_events=events,
+                default_branch=active_branch,
+            )
 
     paired_map = (
         _pair_artifacts_by_run_and_name(cached_artifacts)

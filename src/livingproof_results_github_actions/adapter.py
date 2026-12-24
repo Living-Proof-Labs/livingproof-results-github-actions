@@ -161,11 +161,18 @@ def _read_github(url: str, token: str, *, accept: str) -> bytes:
 def _raise_terminal_http(exc: HTTPError, url: str) -> NoReturn:
     if exc.code == 404:
         raise FileNotFoundError(f"GitHub Actions resource not found ({url}).") from None
+    rate_context: list[str] = []
+    if exc.code in (403, 429):
+        for header in ("X-RateLimit-Remaining", "X-RateLimit-Reset", "Retry-After"):
+            value = str(exc.headers.get(header, "")) if exc.headers is not None else ""
+            if re.fullmatch(r"[0-9]{1,12}", value):
+                rate_context.append(f"{header}={value}")
+    detail = f" ({', '.join(rate_context)})" if rate_context else ""
     if exc.code in _TRANSIENT_HTTP_CODES:
         raise StoreUnavailableError(
-            f"GitHub Actions API temporarily unavailable (HTTP {exc.code}); retry later."
+            f"GitHub Actions API temporarily unavailable (HTTP {exc.code}); retry later.{detail}"
         ) from None
-    raise RuntimeError(f"GitHub Actions API request failed with HTTP {exc.code}.") from None
+    raise RuntimeError(f"GitHub Actions API request failed with HTTP {exc.code}.{detail}") from None
 
 
 def _raise_terminal_transport(exc: URLError | TimeoutError) -> NoReturn:
