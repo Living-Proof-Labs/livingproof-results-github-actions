@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 import zipfile
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -1923,7 +1924,9 @@ def test_load_workflow_artifact_rejects_conflicting_revision_and_preserves_desti
     assert snapshot(destination) == before
 
 
-def test_load_workflow_artifact_keeps_store_collision_guard_on_nonempty_destination(tmp_path):
+def test_load_workflow_artifact_keeps_store_collision_guard_on_nonempty_destination(
+    tmp_path, monkeypatch
+):
     run_a = "0194f0f0-0000-7000-8000-000000000001"
     run_b = "0194f0f0-0000-7000-8000-000000000002"
     a_r2 = _make_revision_archive(
@@ -1961,6 +1964,13 @@ def test_load_workflow_artifact_keeps_store_collision_guard_on_nonempty_destinat
     assert snapshot(destination) == before
 
     # Repeating a workflow load into a store that already holds the exact same snapshots succeeds.
+    # Successful loads rebuild the derived index, including its generation time.
+    # Force the two loads across a clock boundary rather than relying on test speed.
+    from livingproof_results import store
+
+    first_time = datetime(2026, 12, 7, 6, 0, 1, tzinfo=UTC)
+    second_time = datetime(2026, 12, 7, 6, 0, 2, tzinfo=UTC)
+    monkeypatch.setattr(store, "_utc_now", lambda: first_time)
     fresh = tmp_path / "fresh"
     adapter.load_workflow_artifact(
         "Living-Proof-Labs",
@@ -1973,6 +1983,7 @@ def test_load_workflow_artifact_keeps_store_collision_guard_on_nonempty_destinat
         zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
     )
     first = snapshot(fresh)
+    monkeypatch.setattr(store, "_utc_now", lambda: second_time)
     adapter.load_workflow_artifact(
         "Living-Proof-Labs",
         "demo",
@@ -1983,7 +1994,13 @@ def test_load_workflow_artifact_keeps_store_collision_guard_on_nonempty_destinat
         json_fetcher=fetch,
         zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
     )
-    assert snapshot(fresh) == first
+    second = snapshot(fresh)
+    first_index = json.loads(first.pop("index.json"))
+    second_index = json.loads(second.pop("index.json"))
+    assert first_index.pop("generated_at") == "2026-12-07T06:00:01Z"
+    assert second_index.pop("generated_at") == "2026-12-07T06:00:02Z"
+    assert second_index == first_index
+    assert second == first
 
 
 def test_load_artifact_exact_id_loads_exact_revision_and_keeps_collision_guard(tmp_path):
