@@ -103,7 +103,7 @@ jobs:
   save-revision-regression:
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/living-proof-labs/livingproof:17.9.17-development@sha256:4d950d33dff71af19d09ed32bf475474a6bd99db9060d103126cd741a7e670b2
+      image: ghcr.io/living-proof-labs/livingproof:17.9.19-development@sha256:6a5041f6984ab2b0af0ae47c04ea99f3ffd82092f3d0333e1a95a9603b6c3fa5
       options: --user root
     timeout-minutes: 10
     steps:
