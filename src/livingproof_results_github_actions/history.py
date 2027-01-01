@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -178,25 +179,55 @@ def load_default_branch_history(
     )
 
 
-def _keep_indexed_runs(results_dir: Path) -> None:
-    """Drop any unlisted extra run staged by a legacy or custom ``limit + 1`` loader."""
+def _keep_indexed_runs(results_dir: Path, *, limit: int | None = None) -> bool:
+    """Drop any unlisted extra run staged by a legacy or custom ``limit + 1`` loader.
+
+    Returns ``True`` when at least one dropped run ID sorts before the oldest listed
+    run and the store holds at least ``limit`` listed runs, indicating older history
+    existed even if ``index.json`` omitted ``more_available``.
+    """
     index_file = results_dir / "index.json"
-    if not index_file.is_file():
-        return
-    listed = {
-        entry["id"] for entry in json.loads(index_file.read_text(encoding="utf-8")).get("runs", [])
-    }
+    try:
+        st = index_file.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        raise HistoryPreparationError(f"Expected regular file for index descriptor: {index_file}")
+    try:
+        data = json.loads(index_file.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoryPreparationError(
+            f"Invalid JSON in index descriptor {index_file}: {exc}"
+        ) from exc
+    listed = {entry["id"] for entry in data.get("runs", [])}
+    dropped: list[str] = []
     for run_id in run_ids(results_dir):
         if run_id not in listed:
             shutil.rmtree(results_dir / "runs" / run_id)
+            dropped.append(run_id)
+    if not dropped or not listed:
+        return False
+    if limit is not None and len(listed) < limit:
+        return False
+    oldest_listed = min(listed)
+    return any(run_id < oldest_listed for run_id in dropped)
 
 
-def _read_index_descriptor(results_dir: Path) -> tuple[int | None, dict[str, str] | None, bool]:
+def _read_index_descriptor(results_dir: Path) -> tuple[int | None, dict[str, Any] | None, bool]:
     """Return ``(limit, source, more_available)`` from ``index.json`` when present."""
     index_file = results_dir / "index.json"
-    if not index_file.is_file():
+    try:
+        st = index_file.lstat()
+    except FileNotFoundError:
         return None, None, False
-    data = json.loads(index_file.read_text(encoding="utf-8"))
+    if not stat.S_ISREG(st.st_mode):
+        raise HistoryPreparationError(f"Expected regular file for index descriptor: {index_file}")
+    try:
+        data = json.loads(index_file.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoryPreparationError(
+            f"Invalid JSON in index descriptor {index_file}: {exc}"
+        ) from exc
     if not isinstance(data, dict):
         return None, None, False
     raw_limit = data.get("limit")
@@ -254,6 +285,7 @@ def _merge_current_results(
     work: Path,
     *,
     limit: int | None = None,
+    extra_more: bool = False,
 ) -> Path:
     """Copy history and current Results into a new store; current runs win on collision.
 
@@ -262,10 +294,11 @@ def _merge_current_results(
     merged = work / "merged-results"
     (merged / "runs").mkdir(parents=True)
     current_set = set(current_ids)
-    hist_source: dict[str, str] | None = None
-    hist_more = False
+    hist_source: dict[str, Any] | None = None
+    hist_more = extra_more
     if history is not None:
-        _, hist_source, hist_more = _read_index_descriptor(history)
+        _, hist_source, desc_more = _read_index_descriptor(history)
+        hist_more = hist_more or desc_more
         for run_id in _saved_runs(history):
             if run_id not in current_set:
                 shutil.copytree(history / "runs" / run_id, merged / "runs" / run_id)
@@ -338,12 +371,27 @@ def select_history_results(
         missing = exc
 
     if missing is None and _saved_runs(loaded):
-        _keep_indexed_runs(loaded)
+        dropped_unlisted = _keep_indexed_runs(loaded, limit=valid_limit)
         if current_results is None:
-            _cap_runs(loaded, valid_limit)
+            if len(_saved_runs(loaded)) > valid_limit:
+                _cap_runs(loaded, valid_limit)
+            elif dropped_unlisted:
+                _, existing_source, desc_more = _read_index_descriptor(loaded)
+                if not desc_more and len(_saved_runs(loaded)) >= valid_limit:
+                    rebuild_index(
+                        loaded,
+                        limit=valid_limit,
+                        source=existing_source,
+                        more_available=True,
+                    )
             return loaded, DEFAULT_BRANCH_HISTORY
         merged = _merge_current_results(
-            current_results, current_ids, loaded, work, limit=valid_limit
+            current_results,
+            current_ids,
+            loaded,
+            work,
+            limit=valid_limit,
+            extra_more=dropped_unlisted,
         )
         return merged, DEFAULT_BRANCH_HISTORY
 
@@ -911,7 +959,7 @@ def prepare_history(
 ) -> HistoryResult:
     """Prepare a verified multi-run Results directory with optional revision overlay."""
     valid_limit = _validate_limit(limit)
-    owner, name = adapter.parse_owner_repo(repo)
+    adapter.parse_owner_repo(repo)
     resolved_output = output.resolve()
     if output.exists() or output.is_symlink():
         raise HistoryPreparationError(
@@ -939,7 +987,6 @@ def prepare_history(
             loader=loader,
             notify_legacy=notify_legacy,
         )
-        index_source = {"kind": adapter.SOURCE_KIND, "location": f"{owner}/{name}"}
         overlay = overlay_revisions(
             selected_dir,
             output,
@@ -956,7 +1003,6 @@ def prepare_history(
             zip_fetcher=zip_fetcher,
             revision_validator=revision_validator,
             limit=valid_limit,
-            source=index_source,
         )
 
     return HistoryResult(

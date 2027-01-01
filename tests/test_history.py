@@ -1227,7 +1227,11 @@ def test_prepare_history_and_overlay_revisions_preserve_more_available(tmp_path)
     history.prepare_history(prepared_out, repo="o/r", limit=2, loader=capped_loader)
     prep_index = json.loads((prepared_out / "index.json").read_text(encoding="utf-8"))
     assert [e["id"] for e in prep_index["runs"]] == [id1, id2]
-    assert (prep_index["limit"], prep_index["more_available"]) == (2, True)
+    assert (prep_index["limit"], prep_index["more_available"], prep_index["source"]) == (
+        2,
+        True,
+        hist_source,
+    )
     assert_conforms(prepared_out)
 
     # Direct overlay_revisions call without limit/source preserves incoming descriptor.
@@ -1242,3 +1246,99 @@ def test_prepare_history_and_overlay_revisions_preserve_more_available(tmp_path)
         hist_source,
     )
     assert_conforms(direct_out)
+
+
+def test_keep_indexed_runs_preserves_omitted_more_available_and_cap_on_loaded(tmp_path):
+    store1, id1, _ = _make_run_store(tmp_path, "om1")
+    time.sleep(0.01)
+    store2, id2, _ = _make_run_store(tmp_path, "om2")
+    time.sleep(0.01)
+    store3, id3, _ = _make_run_store(tmp_path, "om3")
+    hist_source = {"kind": "github-actions-artifacts", "location": "o/r", "ref": "main"}
+
+    # Legacy/custom limit+1 store with more_available omitted from index.json.
+    def omitted_more_loader(_repo: str, out: Path, **_kw: Any) -> None:
+        save_run(out, store1 / "runs" / id1)
+        save_run(out, store2 / "runs" / id2)
+        save_run(out, store3 / "runs" / id3)
+        rebuild_index(out, limit=2, source=hist_source)
+        idx = json.loads((out / "index.json").read_text(encoding="utf-8"))
+        idx.pop("more_available", None)
+        (out / "index.json").write_text(json.dumps(idx, indent=2) + "\n", encoding="utf-8")
+
+    sel_only, _ = history.select_history_results(
+        "o/r", tmp_path / "work-om-only", limit=2, loader=omitted_more_loader
+    )
+    assert sorted(p.name for p in (sel_only / "runs").iterdir()) == [id2, id3]
+    om_idx = json.loads((sel_only / "index.json").read_text(encoding="utf-8"))
+    assert (om_idx["limit"], om_idx["more_available"], om_idx["source"]) == (
+        2,
+        True,
+        hist_source,
+    )
+    assert_conforms(sel_only)
+
+    sel_collide, _ = history.select_history_results(
+        "o/r",
+        tmp_path / "work-om-collide",
+        current_results=store3,
+        limit=2,
+        loader=omitted_more_loader,
+    )
+    om_col_idx = json.loads((sel_collide / "index.json").read_text(encoding="utf-8"))
+    assert (om_col_idx["limit"], om_col_idx["more_available"], om_col_idx["source"]) == (
+        2,
+        True,
+        hist_source,
+    )
+    assert_conforms(sel_collide)
+
+    # Direct _cap_runs path when loaded has more runs than caller limit (current_results=None).
+    def three_loader(_repo: str, out: Path, **_kw: Any) -> None:
+        save_run(out, store1 / "runs" / id1)
+        save_run(out, store2 / "runs" / id2)
+        save_run(out, store3 / "runs" / id3)
+        rebuild_index(out, limit=3, source=hist_source)
+
+    sel_cap, _ = history.select_history_results(
+        "o/r", tmp_path / "work-loaded-cap", limit=2, loader=three_loader
+    )
+    cap_idx = json.loads((sel_cap / "index.json").read_text(encoding="utf-8"))
+    assert [e["id"] for e in cap_idx["runs"]] == [id2, id3]
+    assert (cap_idx["limit"], cap_idx["more_available"], cap_idx["source"]) == (
+        2,
+        True,
+        hist_source,
+    )
+    assert_conforms(sel_cap)
+
+
+def test_read_index_descriptor_edge_cases(tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert history._read_index_descriptor(empty) == (None, None, False)
+
+    non_dict = tmp_path / "non-dict"
+    non_dict.mkdir()
+    (non_dict / "index.json").write_text("[]", encoding="utf-8")
+    assert history._read_index_descriptor(non_dict) == (None, None, False)
+
+    bad_fields = tmp_path / "bad-fields"
+    bad_fields.mkdir()
+    (bad_fields / "index.json").write_text(
+        json.dumps({"limit": True, "source": "invalid", "more_available": "yes"}),
+        encoding="utf-8",
+    )
+    assert history._read_index_descriptor(bad_fields) == (None, None, False)
+
+    corrupt = tmp_path / "corrupt"
+    corrupt.mkdir()
+    (corrupt / "index.json").write_text("{not-json", encoding="utf-8")
+    with pytest.raises(history.HistoryPreparationError, match="corrupt"):
+        history._read_index_descriptor(corrupt)
+
+    symlink_dir = tmp_path / "symlink"
+    symlink_dir.mkdir()
+    (symlink_dir / "index.json").symlink_to(bad_fields / "index.json")
+    with pytest.raises(history.HistoryPreparationError, match="regular file"):
+        history._read_index_descriptor(symlink_dir)
