@@ -6,8 +6,9 @@ Stores and retrieves Living Proof verification results as GitHub Actions artifac
 
 Stage canonical `runs/<id>/` folders into GitHub Actions artifacts, list workflow
 and repository artifacts, load selected artifacts back into the standard
-Results layout, and prepare capped default-branch histories with optional
-higher-revision overlay (`prepare-history`).
+Results layout, prepare capped default-branch histories with optional
+higher-revision overlay (`prepare-history`), and export verified run folders
+from the current execution as non-blocking JUnit XML (`export-junit`).
 
 ## First useful action
 
@@ -22,6 +23,7 @@ livingproof-results-github-actions load owner/repo --workflow verify.yml --prefi
 livingproof-results-github-actions load owner/repo --workflow verify.yml --prefix livingproof-results- --include-pull-requests --output results
 livingproof-results-github-actions load owner/repo --workflow scenarios.yml --prefix livingproof-results- --include-workflow-dispatch --output results
 livingproof-results-github-actions prepare-history --repo owner/repo --output history --json
+livingproof-results-github-actions export-junit --results-dir results --out artifacts/scenarios.xml --json
 ```
 
 Every command is documented on [Commands](../commands.md), the adapter contract

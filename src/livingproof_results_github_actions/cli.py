@@ -408,3 +408,145 @@ def prepare_history_command(
             f"Prepared history for {result.count} run(s) from {result.source} "
             f"({len(result.overlaid_runs)} overlaid) at {output_dir}."
         )
+
+
+@results_github_actions.command("export-junit")
+@click.option(
+    "--run",
+    "run_folders",
+    type=click.Path(path_type=Path, file_okay=False),
+    multiple=True,
+    help="Individual verified run folder from the current execution (repeatable).",
+)
+@click.option(
+    "--runs-dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    default=None,
+    help="Directory containing immediate child run folders from the current execution.",
+)
+@click.option(
+    "--results-dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    default=None,
+    help="Canonical results directory containing runs/ from the current execution.",
+)
+@click.option(
+    "--planned",
+    "planned_path",
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=None,
+    help="Optional JSON file listing planned scenario trials.",
+)
+@click.option(
+    "--out",
+    "output_path",
+    type=click.Path(path_type=Path, dir_okay=False),
+    required=True,
+    help="Destination path for the exported JUnit XML report.",
+)
+@click.option(
+    "--suite-name",
+    default="livingproof-scenarios",
+    show_default=True,
+    help="Name attribute for the JUnit testsuite element.",
+)
+@click.option(
+    "--report-base-url",
+    default=None,
+    help="Optional base HTTP(S) URL used to build run-specific report_url links.",
+)
+@click.option(
+    "--summary-file",
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=None,
+    help="Optional Markdown file (such as GITHUB_STEP_SUMMARY) to append a concise summary to.",
+)
+@click.option(
+    "--artifact-name",
+    default=None,
+    help="Optional uploaded JUnit XML artifact name to include in the Markdown summary.",
+)
+@click.option(
+    "--check-url",
+    default=None,
+    help="Optional GitHub Check run URL to include in the Markdown summary.",
+)
+@click.option(
+    "--github-output",
+    "github_output",
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=None,
+    help="Append output, exists, and summary counts to this GitHub Actions step output file.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output summary counts as JSON.")
+def export_junit_command(
+    run_folders: tuple[Path, ...],
+    runs_dir: Path | None,
+    results_dir: Path | None,
+    planned_path: Path | None,
+    output_path: Path,
+    suite_name: str,
+    report_base_url: str | None,
+    summary_file: Path | None,
+    artifact_name: str | None,
+    check_url: str | None,
+    github_output: Path | None,
+    as_json: bool,
+) -> None:
+    """Export verified run folders from this execution as JUnit XML.
+
+    Delegates verification, correlation keys, and XML rendering to livingproof-results
+    without reading index.json, regrading runs, or modifying saved evidence.
+
+    Example: results-github-actions export-junit --results-dir results --out artifacts/scenarios.xml
+    """
+    from livingproof_results_github_actions import junit as junit_wrapper
+
+    if not run_folders and runs_dir is None and results_dir is None and planned_path is None:
+        raise click.UsageError(
+            "Provide at least one of --run, --runs-dir, --results-dir, or --planned. "
+            "Example: livingproof-results-github-actions export-junit "
+            "--results-dir results --out artifacts/scenarios.xml"
+        )
+    try:
+        if github_output is not None:
+            output_str = str(output_path)
+            if "\n" in output_str or "\r" in output_str:
+                raise ValueError(
+                    "--out must not contain newline characters when --github-output is set."
+                )
+        report = junit_wrapper.export_junit_report(
+            output_path,
+            run_folders=run_folders,
+            runs_dir=runs_dir,
+            results_dir=results_dir,
+            planned_path=planned_path,
+            suite_name=suite_name,
+            report_base_url=report_base_url,
+        )
+        if summary_file is not None:
+            junit_wrapper.write_step_summary(
+                summary_file,
+                report,
+                artifact_name=artifact_name,
+                check_url=check_url,
+            )
+        if github_output is not None:
+            with github_output.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    f"output={output_path}\n"
+                    "exists=true\n"
+                    f"tests={report.tests}\n"
+                    f"passed={report.passed}\n"
+                    f"failures={report.failures}\n"
+                    f"errors={report.errors}\n"
+                    f"skipped={report.skipped}\n"
+                    f"time_s={report.time_s:.3f}\n"
+                )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(report.summary_dict(output=output_path), indent=2))
+    else:
+        click.echo(str(output_path))

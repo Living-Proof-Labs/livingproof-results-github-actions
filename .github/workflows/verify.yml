@@ -207,6 +207,102 @@ jobs:
             echo "Check: ${{ steps.report.outputs.url }}"
             echo "Raw JUnit report retained for 30 days as artifact junit-report-${{ github.event.pull_request.head.sha || github.sha }}."
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Create synthetic scenario matrix for export-junit smoke
+        id: junit_smoke_fixtures
+        run: |
+          uv run --locked --no-sync --no-python-downloads python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from livingproof_results import RunWriter, save_run
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "scenario-junit-smoke"
+          store = root / "results"
+          for name, verdict, started, completed, reason in (
+              ("pass", "PASS", "2027-01-01T00:00:00+00:00", "2027-01-01T00:00:04.500000+00:00", "Reached goal."),
+              ("fail", "FAIL", "2027-01-01T00:00:10+00:00", "2027-01-01T00:00:18+00:00", "Fell in doorway."),
+          ):
+              src = root / f"{name}-src"
+              ev = root / f"{name}.txt"
+              ev.parent.mkdir(parents=True, exist_ok=True)
+              ev.write_text(f"synthetic {name}\n", encoding="utf-8")
+              writer = RunWriter(src)
+              writer.add_file(
+                  ev,
+                  "file",
+                  title=f"Synthetic {name} evidence",
+                  description="Fixture data for export-junit composite action smoke.",
+                  dest="media/note.txt",
+              )
+              writer.add_evaluator(
+                  "fixture-evaluator",
+                  title="Fixture evaluator",
+                  version="1.0.0",
+                  verdict=verdict,
+                  reasons=[reason],
+              )
+              writer.finish(
+                  trial=f"fixture-{name}",
+                  verdict=verdict,
+                  started_at=started,
+                  provenance={
+                      "robot": {"name": "fixture-bot"},
+                      "simulator": {"name": "mock"},
+                      "completed_at": completed,
+                  },
+              )
+              save_run(store, src)
+
+          planned = root / "planned.json"
+          planned.write_text(
+              json.dumps(
+                  [
+                      {"trial": "fixture-pass", "scenario": "hallway", "robot": "fixture-bot", "simulator": "mock"},
+                      {"trial": "fixture-fail", "scenario": "doorway", "robot": "fixture-bot", "simulator": "mock"},
+                      {"trial": "fixture-missing", "scenario": "ramp", "robot": "fixture-bot", "simulator": "mock"},
+                  ],
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"results={store}\n")
+              out.write(f"planned={planned}\n")
+          PY
+      - name: Exercise export-junit composite action (fixture data, non-blocking)
+        id: junit_smoke
+        uses: ./export-junit
+        with:
+          results-dir: ${{ steps.junit_smoke_fixtures.outputs.results }}
+          planned: ${{ steps.junit_smoke_fixtures.outputs.planned }}
+          output: ${{ runner.temp }}/scenario-junit-smoke/scenarios.xml
+          suite-name: results-github-actions-export-junit-smoke
+          artifact-name: scenario-junit-demo-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          check-name: Scenario JUnit demo (fixture data)
+          publish-check: 'true'
+          upload-artifact: 'true'
+          write-summary: 'true'
+      - name: Verify export-junit composite action outputs
+        env:
+          OUT_XML: ${{ steps.junit_smoke.outputs.output }}
+          OUT_TESTS: ${{ steps.junit_smoke.outputs.tests }}
+          OUT_PASSED: ${{ steps.junit_smoke.outputs.passed }}
+          OUT_FAILURES: ${{ steps.junit_smoke.outputs.failures }}
+          OUT_ERRORS: ${{ steps.junit_smoke.outputs.errors }}
+          OUT_SKIPPED: ${{ steps.junit_smoke.outputs.skipped }}
+          OUT_CHECK_URL: ${{ steps.junit_smoke.outputs.check-url }}
+        run: |
+          test -f "$OUT_XML"
+          test "$OUT_TESTS" = "3"
+          test "$OUT_PASSED" = "1"
+          test "$OUT_FAILURES" = "1"
+          test "$OUT_ERRORS" = "1"
+          test "$OUT_SKIPPED" = "0"
+          case "$OUT_CHECK_URL" in
+            https://*) ;;
+            *) echo "Expected https:// check-url output, got: $OUT_CHECK_URL" >&2; exit 1 ;;
+          esac
   verify-fixture-load:
     needs: [verify]
     if: github.event.action != 'closed' && needs.verify.outputs.artifact-id != ''
