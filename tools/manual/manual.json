@@ -12,7 +12,8 @@
   ],
   "api_modules": [
     "src/livingproof_results_github_actions/adapter.py",
-    "src/livingproof_results_github_actions/history.py"
+    "src/livingproof_results_github_actions/history.py",
+    "src/livingproof_results_github_actions/junit.py"
   ],
   "contract_see_also": [
     {

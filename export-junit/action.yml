@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: Apache-2.0
+# Thin composite Action that exports verified Living Proof run folders from the
+# current workflow execution to a separate JUnit XML artifact, writes a concise
+# job summary, and optionally publishes a non-blocking GitHub Check run.
+# All JUnit verification and mapping logic lives in livingproof-results, and
+# summary formatting lives in livingproof-results-github-actions.
+name: Export scenario JUnit XML
+description: >-
+  Export verified Living Proof run folders from the current execution as a
+  separate non-blocking JUnit XML report, job summary, and optional Check run.
+  Never reads index.json, regrades runs, or alters saved Results.
+
+inputs:
+  results-dir:
+    description: >-
+      Optional canonical results directory containing runs/ from this execution.
+      Neither the directory nor runs/ may be a symlink.
+    required: false
+    default: ''
+  runs-dir:
+    description: >-
+      Optional runs/ directory containing individual verified run folders from
+      this execution (alternative to results-dir or runs).
+    required: false
+    default: ''
+  runs:
+    description: >-
+      Optional newline- or whitespace-separated list of individual run folder
+      paths from this execution.
+    required: false
+    default: ''
+  planned:
+    description: >-
+      Optional JSON file listing planned scenario trials so missing runs appear
+      as infrastructure errors and repeated executions share correlation keys.
+    required: false
+    default: ''
+  output:
+    description: Destination path for the exported JUnit XML file.
+    required: false
+    default: 'artifacts/scenarios.xml'
+  suite-name:
+    description: Name attribute written on the JUnit testsuite element.
+    required: false
+    default: 'livingproof-scenarios'
+  report-base-url:
+    description: >-
+      Optional base HTTP(S) URL of the customer report site used to populate
+      run-specific report_url links.
+    required: false
+    default: ''
+  artifact-name:
+    description: >-
+      Optional name for the separate uploaded JUnit XML artifact. Empty uses
+      livingproof-scenario-junit-<run_id>-<run_attempt>.
+    required: false
+    default: ''
+  upload-artifact:
+    description: >-
+      When 'true', upload the exported JUnit XML as a separate artifact using
+      default repository retention (no retention override).
+    required: false
+    default: 'true'
+  publish-check:
+    description: >-
+      When 'true', publish a non-blocking GitHub Check run with
+      dorny/test-reporter (fail-on-error: false). Requires checks: write on the
+      calling job; set 'false' for read-only jobs.
+    required: false
+    default: 'true'
+  check-name:
+    description: Name of the published GitHub Check run when publish-check is 'true'.
+    required: false
+    default: 'Scenario JUnit report'
+  write-summary:
+    description: >-
+      When 'true', append a concise Markdown summary table to GITHUB_STEP_SUMMARY.
+    required: false
+    default: 'true'
+
+outputs:
+  output:
+    description: Path to the written JUnit XML file.
+    value: ${{ steps.export.outputs.output }}
+  tests:
+    description: Total number of emitted testcases.
+    value: ${{ steps.export.outputs.tests }}
+  passed:
+    description: Number of passing testcases.
+    value: ${{ steps.export.outputs.passed }}
+  failures:
+    description: Number of scenario failure testcases.
+    value: ${{ steps.export.outputs.failures }}
+  errors:
+    description: Number of infrastructure error testcases.
+    value: ${{ steps.export.outputs.errors }}
+  skipped:
+    description: Number of skipped testcases (UNSUPPORTED, INCONCLUSIVE, or NONE).
+    value: ${{ steps.export.outputs.skipped }}
+  time_s:
+    description: Total elapsed scenario time in seconds.
+    value: ${{ steps.export.outputs.time_s }}
+  artifact-name:
+    description: Name of the uploaded JUnit XML artifact (empty when upload-artifact is false).
+    value: ${{ inputs.upload-artifact == 'true' && (inputs.artifact-name || format('livingproof-scenario-junit-{0}-{1}', github.run_id, github.run_attempt)) || '' }}
+  check-url:
+    description: URL of the published GitHub Check run (empty when publish-check is false).
+    value: ${{ steps.report.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check for preinstalled uv
+      id: check_uv
+      shell: bash
+      run: |
+        if command -v uv >/dev/null 2>&1; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "present=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Set up uv
+      if: steps.check_uv.outputs.present != 'true'
+      uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+
+    - name: Export scenario JUnit XML
+      id: export
+      shell: bash
+      env:
+        INPUT_RESULTS_DIR: ${{ inputs.results-dir }}
+        INPUT_RUNS_DIR: ${{ inputs.runs-dir }}
+        INPUT_RUNS: ${{ inputs.runs }}
+        INPUT_PLANNED: ${{ inputs.planned }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_SUITE_NAME: ${{ inputs.suite-name }}
+        INPUT_REPORT_BASE_URL: ${{ inputs.report-base-url }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.upload-artifact == 'true' && (inputs.artifact-name || format('livingproof-scenario-junit-{0}-{1}', github.run_id, github.run_attempt)) || '' }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
+      run: |
+        set -euo pipefail
+        args=(
+          --out="$INPUT_OUTPUT"
+          --suite-name="$INPUT_SUITE_NAME"
+          --github-output="$GITHUB_OUTPUT"
+        )
+        if [ -n "$INPUT_RESULTS_DIR" ]; then
+          args+=(--results-dir="$INPUT_RESULTS_DIR")
+        fi
+        if [ -n "$INPUT_RUNS_DIR" ]; then
+          args+=(--runs-dir="$INPUT_RUNS_DIR")
+        fi
+        if [ -n "$INPUT_RUNS" ]; then
+          IFS=$' \t\r\n' read -r -d '' -a run_paths < <(printf '%s' "$INPUT_RUNS") || true
+          for run_path in "${run_paths[@]}"; do
+            if [ -n "$run_path" ]; then
+              args+=(--run="$run_path")
+            fi
+          done
+        fi
+        if [ -n "$INPUT_PLANNED" ]; then
+          args+=(--planned="$INPUT_PLANNED")
+        fi
+        if [ -n "$INPUT_REPORT_BASE_URL" ]; then
+          args+=(--report-base-url="$INPUT_REPORT_BASE_URL")
+        fi
+        if [ -n "$INPUT_ARTIFACT_NAME" ]; then
+          args+=(--artifact-name="$INPUT_ARTIFACT_NAME")
+        fi
+        if [ "$INPUT_WRITE_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          args+=(--summary-file="$GITHUB_STEP_SUMMARY")
+        fi
+        UV_PROJECT_ENVIRONMENT="${RUNNER_TEMP}/livingproof-results-github-actions-junit-venv" \
+          uv run --frozen --no-dev --project "$GITHUB_ACTION_PATH/.." -- \
+          livingproof-results-github-actions export-junit "${args[@]}"
+
+    - name: Publish scenario JUnit Check run
+      id: report
+      if: ${{ inputs.publish-check == 'true' && steps.export.outputs.exists == 'true' }}
+      uses: dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13 # v3.3.3
+      with:
+        name: ${{ inputs.check-name }}
+        path: ${{ inputs.output }}
+        reporter: java-junit
+        fail-on-error: false
+        fail-on-empty: true
+
+    - name: Append Check URL to job summary
+      if: ${{ inputs.write-summary == 'true' && steps.report.outputs.url != '' }}
+      shell: bash
+      env:
+        CHECK_URL: ${{ steps.report.outputs.url }}
+      run: |
+        set -euo pipefail
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          case "$CHECK_URL" in
+            http://*|https://*)
+              printf 'Check: %s\n' "$CHECK_URL" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac
+        fi
+
+    - name: Upload scenario JUnit XML artifact
+      if: ${{ inputs.upload-artifact == 'true' && steps.export.outputs.exists == 'true' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ inputs.artifact-name || format('livingproof-scenario-junit-{0}-{1}', github.run_id, github.run_attempt) }}
+        path: ${{ inputs.output }}
+        if-no-files-found: error
