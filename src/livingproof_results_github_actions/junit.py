@@ -14,7 +14,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from livingproof_results.junit import (
+from livingproof_results import (
     DEFAULT_SUITE_NAME,
     JUnitReport,
     JUnitTestCase,
@@ -166,8 +166,10 @@ def format_step_summary(
     safe_check_url = _safe_http_url(check_url)
     if safe_check_url:
         lines.append(f"Check: {safe_check_url}")
-    if artifact_name and artifact_name.strip():
-        lines.append(f"JUnit XML artifact: {_md_code_span(artifact_name.strip(), max_chars=160)}")
+    if artifact_name:
+        cleaned_artifact = " ".join(_CONTROL_CHARS.sub(" ", artifact_name).split())
+        if cleaned_artifact:
+            lines.append(f"JUnit XML artifact: {_md_code_span(cleaned_artifact, max_chars=160)}")
 
     if report.testcases:
         lines.extend(

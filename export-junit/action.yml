@@ -213,7 +213,7 @@ runs:
       run: |
         set -euo pipefail
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          url_re='^https?://[^][:space:]<>()[\"`'\'']+$'
+          url_re='^https?://[^][:space:][:cntrl:]<>()[\"`'\'']+$'
           if [[ "$CHECK_URL" =~ $url_re ]]; then
             printf 'Check: %s\n' "$CHECK_URL" >> "$GITHUB_STEP_SUMMARY"
           fi

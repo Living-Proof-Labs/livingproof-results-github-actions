@@ -288,6 +288,7 @@ def test_export_junit_cli_rejects_newline_in_output_for_github_output(tmp_path, 
     )
     assert res.exit_code != 0
     assert "must not contain newline characters" in res.output
+    assert not bad_out.exists()
     assert not gh_out.exists()
 
 
@@ -320,6 +321,12 @@ def test_format_step_summary_escapes_html_links_images_and_code_spans():
     assert "``a`[click](https://evil.example)`b``" in summary
     assert "Check:" not in summary
     assert "[View](" not in summary
+
+    empty_artifact_summary = junit_wrapper.format_step_summary(
+        report,  # type: ignore[arg-type]
+        artifact_name="\x01\t\x02",
+    )
+    assert "JUnit XML artifact:" not in empty_artifact_summary
 
 
 def test_format_step_summary_bounds_rows_and_blocks_unsafe_check_url():
