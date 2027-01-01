@@ -775,6 +775,7 @@ def test_list_and_load_workflow_artifacts(tmp_path, fixture_archive):
     assert loaded["runs"] == [FIXTURE_RUN_ID]
     assert loaded["index"] == str(out_dir / "index.json")
     assert (loaded["limit"], loaded["more_available"]) == (1, True)
+    assert sorted(p.name for p in (out_dir / "runs").iterdir()) == [FIXTURE_RUN_ID]
 
 
 def test_a_bad_run_later_in_the_archive_stops_the_earlier_runs_being_saved(tmp_path):
@@ -1572,6 +1573,7 @@ def test_load_workflow_artifact_stops_scanning_once_limit_is_met(tmp_path):
     )
     assert loaded["runs"] == [first_id]
     assert loaded["more_available"] is True
+    assert sorted(p.name for p in (tmp_path / "out" / "runs").iterdir()) == [first_id]
     assert len(fetched_run_artifacts) == 2
 
 
@@ -1778,7 +1780,8 @@ def test_load_workflow_artifact_limit_two_does_not_drop_b_when_revisions_precede
     )
     assert loaded_one["more_available"] is True
     assert (out_one / "runs" / run_a / "run.json").is_file()
-    assert (out_one / "runs" / run_b / "run.json").is_file()
+    assert not (out_one / "runs" / run_b).exists()
+    assert sorted(p.name for p in (out_one / "runs").iterdir()) == [run_a]
     assert (
         json.loads((out_one / "runs" / run_a / "run.json").read_text(encoding="utf-8"))["revision"]
         == 2

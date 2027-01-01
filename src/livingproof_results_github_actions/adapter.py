@@ -814,12 +814,13 @@ def load_workflow_artifact(
 
     Candidate archives are extracted into a temporary stage, verified, and grouped by
     run ID so the latest eligible revision per run is selected before applying ``limit``.
-    Up to ``limit + 1`` distinct runs are materialized atomically so ``index.json``
-    (written with ``limit=`` and the repository as ``source``, plus ``ref`` for the
-    default branch when neither ``include_pull_requests`` nor
+    Up to ``limit + 1`` distinct runs are scanned and verified so ``index.json``
+    (written with ``limit=``, ``more_available=``, and the repository as ``source``,
+    plus ``ref`` for the default branch when neither ``include_pull_requests`` nor
     ``include_workflow_dispatch`` is set) lists the newest ``limit`` distinct runs and
-    records ``more_available: true`` when an older distinct run exists. The returned
-    ``runs`` and ``manifests`` name only the runs the index lists.
+    records ``more_available: true`` when an older distinct run exists without saving
+    that unlisted run into ``runs/``. The returned ``runs`` and ``manifests`` name only
+    the runs the index lists.
     Default-branch discovery may omit a canonical artifact only after Results independently
     verifies it as unsupported v3; omissions are reported and never count toward the limit.
     """
@@ -926,7 +927,9 @@ def load_workflow_artifact(
             )
 
         selected_folders: list[Path] = []
-        for run_id in discovered_order[: limit + 1]:
+        # Still scanned up to limit + 1 above so legacy/conflict checks run on the extra
+        # run, but only materialize the newest `limit` distinct runs into runs/.
+        for run_id in discovered_order[:limit]:
             run_candidates = candidates_by_run[run_id]
             winner = select_latest_snapshot(run_id, (snap for snap, _ in run_candidates))
             winning_folder = next(folder for snap, folder in run_candidates if snap == winner)
@@ -934,10 +937,13 @@ def load_workflow_artifact(
 
         _save_all_or_none(output_dir, selected_folders)
 
+    more_available = True if len(discovered_order) > limit else None
     source = {"kind": SOURCE_KIND, "location": f"{owner}/{repo}"}
     if not include_pull_requests and not include_workflow_dispatch:
         source["ref"] = default_branch
-    index_file = rebuild_index(output_dir, limit=limit, source=source)
+    index_file = rebuild_index(
+        output_dir, limit=limit, source=source, more_available=more_available
+    )
     for artifact in legacy_artifacts:
         (notify_legacy or _LOG.warning)(
             f"Omitted verified but unsupported Results v3 artifact {artifact} from History; "
@@ -945,7 +951,7 @@ def load_workflow_artifact(
         )
     index = json.loads(index_file.read_text(encoding="utf-8"))
     listed = {entry["id"] for entry in index["runs"]}
-    runs = [run_id for run_id in discovered_order[: limit + 1] if run_id in listed]
+    runs = [run_id for run_id in discovered_order[:limit] if run_id in listed]
     return {
         "index": str(index_file),
         "runs": runs,
