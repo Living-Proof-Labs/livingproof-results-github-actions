@@ -221,3 +221,33 @@ def test_load_still_rejects_corrupt_extra_run_used_for_more_available(tmp_path):
             zip_fetcher=corrupt_older,
         )
     assert not out.exists()
+
+
+def test_load_into_existing_store_with_older_run_derives_more_available(tmp_path):
+    existing_archive = _make_run_archive(tmp_path / "existing", _run_id(1))
+    out = tmp_path / "existing-out"
+    adapter.load_artifact(f"{OWNER}/{REPO}#42", out, "tok", fetcher=lambda *_a: existing_archive)
+    fetch_json, _, _ = _history(tmp_path, 2)
+    # Workflow has only run 2 (newer) while run 1 already exists in out/runs/.
+    archives = {"902": _make_run_archive(tmp_path / "w2", _run_id(2))}
+
+    def only_run_two(url: str, token: str) -> dict:
+        if "/actions/workflows/7/runs?" in url:
+            return {"workflow_runs": [{"id": 2, "event": "push", "head_branch": "trunk"}]}
+        return fetch_json(url, token)
+
+    loaded = adapter.load_workflow_artifact(
+        OWNER,
+        REPO,
+        "v.yml",
+        out,
+        "tok",
+        limit=1,
+        json_fetcher=only_run_two,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    index = json.loads((out / "index.json").read_text(encoding="utf-8"))
+    assert loaded["runs"] == [_run_id(2)]
+    assert (index["limit"], index["count"], index["more_available"]) == (1, 1, True)
+    assert [entry["id"] for entry in index["runs"]] == [_run_id(2)]
+    assert conformance_problems(out) == []

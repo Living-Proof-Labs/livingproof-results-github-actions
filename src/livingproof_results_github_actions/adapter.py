@@ -937,7 +937,7 @@ def load_workflow_artifact(
 
         _save_all_or_none(output_dir, selected_folders)
 
-    more_available = len(discovered_order) > limit
+    more_available = True if len(discovered_order) > limit else None
     source = {"kind": SOURCE_KIND, "location": f"{owner}/{repo}"}
     if not include_pull_requests and not include_workflow_dispatch:
         source["ref"] = default_branch
