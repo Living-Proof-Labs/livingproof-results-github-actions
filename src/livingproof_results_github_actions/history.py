@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -178,17 +179,66 @@ def load_default_branch_history(
     )
 
 
-def _keep_indexed_runs(results_dir: Path) -> None:
-    """Drop any unlisted extra run staged by a legacy or custom ``limit + 1`` loader."""
+def _keep_indexed_runs(results_dir: Path, *, limit: int | None = None) -> bool:
+    """Drop any unlisted extra run staged by a legacy or custom ``limit + 1`` loader.
+
+    Returns ``True`` when at least one dropped run ID sorts before the oldest listed
+    run and the store holds at least ``limit`` listed runs, indicating older history
+    existed even if ``index.json`` omitted ``more_available``.
+    """
     index_file = results_dir / "index.json"
-    if not index_file.is_file():
-        return
-    listed = {
-        entry["id"] for entry in json.loads(index_file.read_text(encoding="utf-8")).get("runs", [])
-    }
+    try:
+        st = index_file.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        raise HistoryPreparationError(f"Expected regular file for index descriptor: {index_file}")
+    try:
+        data = json.loads(index_file.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoryPreparationError(
+            f"Invalid JSON in index descriptor {index_file}: {exc}"
+        ) from exc
+    listed = {entry["id"] for entry in data.get("runs", [])}
+    dropped: list[str] = []
     for run_id in run_ids(results_dir):
         if run_id not in listed:
             shutil.rmtree(results_dir / "runs" / run_id)
+            dropped.append(run_id)
+    if not dropped or not listed:
+        return False
+    if limit is not None and len(listed) < limit:
+        return False
+    oldest_listed = min(listed)
+    return any(run_id < oldest_listed for run_id in dropped)
+
+
+def _read_index_descriptor(results_dir: Path) -> tuple[int | None, dict[str, Any] | None, bool]:
+    """Return ``(limit, source, more_available)`` from ``index.json`` when present."""
+    index_file = results_dir / "index.json"
+    try:
+        st = index_file.lstat()
+    except FileNotFoundError:
+        return None, None, False
+    if not stat.S_ISREG(st.st_mode):
+        raise HistoryPreparationError(f"Expected regular file for index descriptor: {index_file}")
+    try:
+        data = json.loads(index_file.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HistoryPreparationError(
+            f"Invalid JSON in index descriptor {index_file}: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        return None, None, False
+    raw_limit = data.get("limit")
+    parsed_limit = (
+        raw_limit
+        if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit >= 1
+        else None
+    )
+    raw_source = data.get("source")
+    parsed_source = raw_source if isinstance(raw_source, dict) else None
+    return parsed_limit, parsed_source, data.get("more_available") is True
 
 
 def _saved_runs(results_dir: Path) -> list[str]:
@@ -202,9 +252,10 @@ def _cap_runs(results_dir: Path, limit: int) -> None:
     ids = _saved_runs(results_dir)
     if len(ids) <= limit:
         return
+    _, existing_source, _ = _read_index_descriptor(results_dir)
     for run_id in ids[:-limit]:
         shutil.rmtree(results_dir / "runs" / run_id)
-    rebuild_index(results_dir)
+    rebuild_index(results_dir, limit=limit, source=existing_source, more_available=True)
 
 
 def _current_runs(current_results: Path) -> list[str]:
@@ -232,6 +283,9 @@ def _merge_current_results(
     current_ids: Sequence[str],
     history: Path | None,
     work: Path,
+    *,
+    limit: int | None = None,
+    extra_more: bool = False,
 ) -> Path:
     """Copy history and current Results into a new store; current runs win on collision.
 
@@ -240,13 +294,27 @@ def _merge_current_results(
     merged = work / "merged-results"
     (merged / "runs").mkdir(parents=True)
     current_set = set(current_ids)
+    hist_source: dict[str, Any] | None = None
+    hist_more = extra_more
     if history is not None:
+        _, hist_source, desc_more = _read_index_descriptor(history)
+        hist_more = hist_more or desc_more
         for run_id in _saved_runs(history):
             if run_id not in current_set:
                 shutil.copytree(history / "runs" / run_id, merged / "runs" / run_id)
     for run_id in current_ids:
         shutil.copytree(current_results / "runs" / run_id, merged / "runs" / run_id)
-    rebuild_index(merged)
+    total_ids = sorted(entry.name for entry in (merged / "runs").iterdir() if entry.is_dir())
+    dropped = False
+    if limit is not None and len(total_ids) > limit:
+        for run_id in total_ids[:-limit]:
+            shutil.rmtree(merged / "runs" / run_id)
+        total_ids = total_ids[-limit:]
+        dropped = True
+    more_available = (
+        True if (dropped or (hist_more and limit is not None and len(total_ids) >= limit)) else None
+    )
+    rebuild_index(merged, limit=limit, source=hist_source, more_available=more_available)
     return merged
 
 
@@ -303,17 +371,34 @@ def select_history_results(
         missing = exc
 
     if missing is None and _saved_runs(loaded):
-        _keep_indexed_runs(loaded)
+        dropped_unlisted = _keep_indexed_runs(loaded, limit=valid_limit)
         if current_results is None:
-            _cap_runs(loaded, valid_limit)
+            if len(_saved_runs(loaded)) > valid_limit:
+                _cap_runs(loaded, valid_limit)
+            elif dropped_unlisted:
+                _, existing_source, desc_more = _read_index_descriptor(loaded)
+                if not desc_more and len(_saved_runs(loaded)) >= valid_limit:
+                    rebuild_index(
+                        loaded,
+                        limit=valid_limit,
+                        source=existing_source,
+                        more_available=True,
+                    )
             return loaded, DEFAULT_BRANCH_HISTORY
-        merged = _merge_current_results(current_results, current_ids, loaded, work)
-        _cap_runs(merged, valid_limit)
+        merged = _merge_current_results(
+            current_results,
+            current_ids,
+            loaded,
+            work,
+            limit=valid_limit,
+            extra_more=dropped_unlisted,
+        )
         return merged, DEFAULT_BRANCH_HISTORY
 
     if current_results is not None:
-        only_current = _merge_current_results(current_results, current_ids, None, work)
-        _cap_runs(only_current, valid_limit)
+        only_current = _merge_current_results(
+            current_results, current_ids, None, work, limit=valid_limit
+        )
         return only_current, CURRENT_RESULTS
 
     if fallback_results is not None and _saved_runs(fallback_results):
@@ -710,6 +795,7 @@ def overlay_revisions(
     ids = list(run_ids(results_dir))
     if not ids:
         raise HistoryPreparationError("No saved runs found in the input results directory.")
+    in_limit, in_source, in_more = _read_index_descriptor(results_dir)
 
     workflow = revision_workflow.strip()
     if not workflow and paired_artifact_prefix.strip():
@@ -824,8 +910,23 @@ def overlay_revisions(
         staging = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=f".{output_dir.name}.tmp-"))
         try:
             adapter._save_all_or_none(staging, selected_folders)
-            index_source = source or {"kind": adapter.SOURCE_KIND, "location": f"{owner}/{name}"}
-            rebuild_index(staging, limit=limit, source=index_source)
+            index_source = (
+                source
+                if source is not None
+                else (in_source or {"kind": adapter.SOURCE_KIND, "location": f"{owner}/{name}"})
+            )
+            effective_limit = limit if limit is not None else in_limit
+            effective_more = (
+                True
+                if (in_more and effective_limit is not None and len(ids) >= effective_limit)
+                else None
+            )
+            rebuild_index(
+                staging,
+                limit=effective_limit,
+                source=index_source,
+                more_available=effective_more,
+            )
             os.rename(staging, output_dir)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
@@ -858,7 +959,7 @@ def prepare_history(
 ) -> HistoryResult:
     """Prepare a verified multi-run Results directory with optional revision overlay."""
     valid_limit = _validate_limit(limit)
-    owner, name = adapter.parse_owner_repo(repo)
+    adapter.parse_owner_repo(repo)
     resolved_output = output.resolve()
     if output.exists() or output.is_symlink():
         raise HistoryPreparationError(
@@ -886,7 +987,6 @@ def prepare_history(
             loader=loader,
             notify_legacy=notify_legacy,
         )
-        index_source = {"kind": adapter.SOURCE_KIND, "location": f"{owner}/{name}"}
         overlay = overlay_revisions(
             selected_dir,
             output,
@@ -903,7 +1003,6 @@ def prepare_history(
             zip_fetcher=zip_fetcher,
             revision_validator=revision_validator,
             limit=valid_limit,
-            source=index_source,
         )
 
     return HistoryResult(
