@@ -179,7 +179,7 @@ def load_default_branch_history(
 
 
 def _keep_indexed_runs(results_dir: Path) -> None:
-    """Drop the adapter's extra ``limit + 1`` run staged only for ``more_available``."""
+    """Drop any unlisted extra run staged by a legacy or custom ``limit + 1`` loader."""
     index_file = results_dir / "index.json"
     if not index_file.is_file():
         return

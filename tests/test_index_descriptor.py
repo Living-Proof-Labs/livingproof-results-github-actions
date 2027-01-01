@@ -2,6 +2,7 @@
 """load writes an honest index.json descriptor: limit, more_available and source."""
 
 import json
+import zipfile
 
 import pytest
 from click.testing import CliRunner
@@ -80,6 +81,7 @@ def test_load_records_the_limit_and_whether_more_runs_exist(
         more_available,
     )
     assert [entry["id"] for entry in index["runs"]] == [_run_id(n) for n in listed]
+    assert sorted(p.name for p in (out / "runs").iterdir()) == [_run_id(n) for n in listed]
     assert sorted(loaded["runs"]) == [_run_id(n) for n in listed]
     assert set(loaded["manifests"]) == set(loaded["runs"])
     assert (loaded["limit"], loaded["more_available"]) == (3, more_available)
@@ -151,3 +153,71 @@ def test_cli_load_json_reports_limit_and_more_available(tmp_path, monkeypatch):
     payload = json.loads(res.output)
     assert (payload["limit"], payload["more_available"]) == (2, True)
     assert len(payload["runs"]) == 2
+    assert sorted(p.name for p in (out / "runs").iterdir()) == sorted(payload["runs"])
+
+
+def test_load_keeps_newest_workflow_runs_without_saving_older_extra_run(tmp_path):
+    # Workflow discovery order (newest workflow run first) has ascending UUIDv7 IDs.
+    archives = {
+        "903": _make_run_archive(tmp_path / "w3", _run_id(1)),
+        "902": _make_run_archive(tmp_path / "w2", _run_id(2)),
+        "901": _make_run_archive(tmp_path / "w1", _run_id(3)),
+    }
+
+    def fetch_json(url: str, _token: str) -> dict:
+        if url.endswith(f"/repos/{OWNER}/{REPO}"):
+            return {"default_branch": "trunk"}
+        if "/actions/workflows?" in url:
+            return {"workflows": [{"id": 7, "name": "Verify", "path": ".github/workflows/v.yml"}]}
+        if "/actions/workflows/7/runs?" in url:
+            return {
+                "workflow_runs": [
+                    {"id": 3, "event": "push", "head_branch": "trunk"},
+                    {"id": 2, "event": "push", "head_branch": "trunk"},
+                    {"id": 1, "event": "push", "head_branch": "trunk"},
+                ]
+            }
+        n = int(url.split("/actions/runs/")[1].split("/")[0])
+        return {"artifacts": [{"id": 900 + n, "name": f"livingproof-results-{n}"}]}
+
+    out = tmp_path / "out"
+    loaded = adapter.load_workflow_artifact(
+        OWNER,
+        REPO,
+        "v.yml",
+        out,
+        "tok",
+        limit=2,
+        json_fetcher=fetch_json,
+        zip_fetcher=lambda _o, _r, aid, _t: archives[aid],
+    )
+    index = json.loads((out / "index.json").read_text(encoding="utf-8"))
+    expected = [_run_id(1), _run_id(2)]
+    assert loaded["runs"] == expected
+    assert [entry["id"] for entry in index["runs"]] == expected
+    assert sorted(p.name for p in (out / "runs").iterdir()) == expected
+    assert (index["limit"], index["count"], index["more_available"]) == (2, 2, True)
+    assert conformance_problems(out) == []
+
+
+def test_load_still_rejects_corrupt_extra_run_used_for_more_available(tmp_path):
+    fetch_json, fetch_zip, _ = _history(tmp_path, 2)
+    out = tmp_path / "corrupt-extra"
+
+    def corrupt_older(owner, repo, artifact_id, token):
+        if artifact_id == "901":
+            return b"not a zip archive"
+        return fetch_zip(owner, repo, artifact_id, token)
+
+    with pytest.raises(zipfile.BadZipFile):
+        adapter.load_workflow_artifact(
+            OWNER,
+            REPO,
+            "v.yml",
+            out,
+            "tok",
+            limit=1,
+            json_fetcher=fetch_json,
+            zip_fetcher=corrupt_older,
+        )
+    assert not out.exists()

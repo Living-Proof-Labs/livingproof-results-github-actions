@@ -199,6 +199,7 @@ def test_legacy_is_not_counted_toward_limit_or_more_available(tmp_path, monkeypa
     assert data["runs"] == [current_id]
     assert data["limit"] == 1
     assert data["more_available"] is True
+    assert sorted(p.name for p in (tmp_path / "history" / "runs").iterdir()) == [current_id]
 
 
 def test_legacy_and_current_same_revision_conflict(tmp_path, monkeypatch):
