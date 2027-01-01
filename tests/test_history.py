@@ -1101,3 +1101,144 @@ def test_prepare_history_combines_current_results_and_revision_overlay(tmp_path)
     assert result.overlaid_runs == [curr_id]
     assert result.runs == [curr_id]
     assert_conforms(output)
+
+
+def test_select_history_results_preserves_more_available_on_cap_merge_and_collision(tmp_path):
+    store1, id1, _ = _make_run_store(tmp_path, "ma1")
+    time.sleep(0.01)
+    store2, id2, _ = _make_run_store(tmp_path, "ma2")
+    time.sleep(0.01)
+    store3, id3, _ = _make_run_store(tmp_path, "ma3")
+    hist_source = {"kind": "github-actions-artifacts", "location": "o/r", "ref": "main"}
+
+    # 1. fallback_results capped from 3 to 2 preserves source, sets limit=2 and more_available=True.
+    fallback = tmp_path / "fb-cap"
+    save_run(fallback, store1 / "runs" / id1)
+    save_run(fallback, store2 / "runs" / id2)
+    save_run(fallback, store3 / "runs" / id3)
+    rebuild_index(fallback, source=hist_source)
+
+    def missing_loader(*_a: Any, **_kw: Any) -> None:
+        raise FileNotFoundError("no prior history")
+
+    fb_sel, fb_src = history.select_history_results(
+        "o/r", tmp_path / "work-fb", fallback_results=fallback, limit=2, loader=missing_loader
+    )
+    assert fb_src == history.FALLBACK_RESULTS
+    fb_index = json.loads((fb_sel / "index.json").read_text(encoding="utf-8"))
+    assert [e["id"] for e in fb_index["runs"]] == [id2, id3]
+    assert (fb_index["limit"], fb_index["more_available"], fb_index["source"]) == (
+        2,
+        True,
+        hist_source,
+    )
+    assert_conforms(fb_sel)
+
+    # 2. Loaded history with more_available=True (no unlisted run) + colliding current run keeps
+    # limit, source, and more_available=True.
+    def capped_more_loader(_repo: str, out: Path, **_kw: Any) -> None:
+        save_run(out, store1 / "runs" / id1)
+        save_run(out, store2 / "runs" / id2)
+        rebuild_index(out, limit=2, source=hist_source, more_available=True)
+
+    collide_sel, collide_src = history.select_history_results(
+        "o/r",
+        tmp_path / "work-collide",
+        current_results=store2,
+        limit=2,
+        loader=capped_more_loader,
+    )
+    assert collide_src == history.DEFAULT_BRANCH_HISTORY
+    c_index = json.loads((collide_sel / "index.json").read_text(encoding="utf-8"))
+    assert [e["id"] for e in c_index["runs"]] == [id1, id2]
+    assert (c_index["limit"], c_index["more_available"], c_index["source"]) == (
+        2,
+        True,
+        hist_source,
+    )
+    assert_conforms(collide_sel)
+
+    # 3. Loaded history with limit=1, more_available=False + newer current run evicts old run and
+    # records more_available=True while keeping source.
+    def one_loader(_repo: str, out: Path, **_kw: Any) -> None:
+        save_run(out, store1 / "runs" / id1)
+        rebuild_index(out, limit=1, source=hist_source)
+
+    evict_sel, _ = history.select_history_results(
+        "o/r", tmp_path / "work-evict", current_results=store2, limit=1, loader=one_loader
+    )
+    e_index = json.loads((evict_sel / "index.json").read_text(encoding="utf-8"))
+    assert [e["id"] for e in e_index["runs"]] == [id2]
+    assert (e_index["limit"], e_index["more_available"], e_index["source"]) == (
+        1,
+        True,
+        hist_source,
+    )
+    assert_conforms(evict_sel)
+
+    # 4. Loaded history with 1 run, limit=2, more_available=False + newer current run stays False.
+    nonfull_sel, _ = history.select_history_results(
+        "o/r", tmp_path / "work-nonfull", current_results=store2, limit=2, loader=one_loader
+    )
+    n_index = json.loads((nonfull_sel / "index.json").read_text(encoding="utf-8"))
+    assert [e["id"] for e in n_index["runs"]] == [id1, id2]
+    assert (n_index["limit"], n_index["more_available"], n_index["source"]) == (
+        2,
+        False,
+        hist_source,
+    )
+    assert_conforms(nonfull_sel)
+
+    # 5. current_results alone with 3 runs capped to limit=2 records more_available=True.
+    curr_sel, curr_src = history.select_history_results(
+        "o/r", tmp_path / "work-curr", current_results=fallback, limit=2, loader=missing_loader
+    )
+    assert curr_src == history.CURRENT_RESULTS
+    cur_index = json.loads((curr_sel / "index.json").read_text(encoding="utf-8"))
+    assert [e["id"] for e in cur_index["runs"]] == [id2, id3]
+    assert (cur_index["limit"], cur_index["more_available"]) == (2, True)
+    assert_conforms(curr_sel)
+
+    # 6. Custom loader mismatch (limit=2, more_available=True, caller limit=5) does not raise.
+    mismatch_sel, _ = history.select_history_results(
+        "o/r",
+        tmp_path / "work-mismatch",
+        current_results=store2,
+        limit=5,
+        loader=capped_more_loader,
+    )
+    m_index = json.loads((mismatch_sel / "index.json").read_text(encoding="utf-8"))
+    assert (m_index["limit"], m_index["count"], m_index["more_available"]) == (5, 2, False)
+    assert_conforms(mismatch_sel)
+
+
+def test_prepare_history_and_overlay_revisions_preserve_more_available(tmp_path):
+    store1, id1, _ = _make_run_store(tmp_path, "ovma1")
+    time.sleep(0.01)
+    store2, id2, _ = _make_run_store(tmp_path, "ovma2")
+    hist_source = {"kind": "github-actions-artifacts", "location": "o/r", "ref": "main"}
+
+    def capped_loader(_repo: str, out: Path, **_kw: Any) -> None:
+        save_run(out, store1 / "runs" / id1)
+        save_run(out, store2 / "runs" / id2)
+        rebuild_index(out, limit=2, source=hist_source, more_available=True)
+
+    prepared_out = tmp_path / "prepared-ma"
+    history.prepare_history(prepared_out, repo="o/r", limit=2, loader=capped_loader)
+    prep_index = json.loads((prepared_out / "index.json").read_text(encoding="utf-8"))
+    assert [e["id"] for e in prep_index["runs"]] == [id1, id2]
+    assert (prep_index["limit"], prep_index["more_available"]) == (2, True)
+    assert_conforms(prepared_out)
+
+    # Direct overlay_revisions call without limit/source preserves incoming descriptor.
+    direct_in = tmp_path / "direct-in"
+    capped_loader("o/r", direct_in)
+    direct_out = tmp_path / "direct-out"
+    history.overlay_revisions(direct_in, direct_out, repo="o/r")
+    direct_index = json.loads((direct_out / "index.json").read_text(encoding="utf-8"))
+    assert (direct_index["limit"], direct_index["more_available"], direct_index["source"]) == (
+        2,
+        True,
+        hist_source,
+    )
+    assert_conforms(direct_out)

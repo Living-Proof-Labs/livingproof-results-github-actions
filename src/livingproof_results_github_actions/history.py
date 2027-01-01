@@ -191,6 +191,25 @@ def _keep_indexed_runs(results_dir: Path) -> None:
             shutil.rmtree(results_dir / "runs" / run_id)
 
 
+def _read_index_descriptor(results_dir: Path) -> tuple[int | None, dict[str, str] | None, bool]:
+    """Return ``(limit, source, more_available)`` from ``index.json`` when present."""
+    index_file = results_dir / "index.json"
+    if not index_file.is_file():
+        return None, None, False
+    data = json.loads(index_file.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return None, None, False
+    raw_limit = data.get("limit")
+    parsed_limit = (
+        raw_limit
+        if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit >= 1
+        else None
+    )
+    raw_source = data.get("source")
+    parsed_source = raw_source if isinstance(raw_source, dict) else None
+    return parsed_limit, parsed_source, data.get("more_available") is True
+
+
 def _saved_runs(results_dir: Path) -> list[str]:
     if not (results_dir / "index.json").is_file() or not (results_dir / "runs").is_dir():
         return []
@@ -202,9 +221,10 @@ def _cap_runs(results_dir: Path, limit: int) -> None:
     ids = _saved_runs(results_dir)
     if len(ids) <= limit:
         return
+    _, existing_source, _ = _read_index_descriptor(results_dir)
     for run_id in ids[:-limit]:
         shutil.rmtree(results_dir / "runs" / run_id)
-    rebuild_index(results_dir)
+    rebuild_index(results_dir, limit=limit, source=existing_source, more_available=True)
 
 
 def _current_runs(current_results: Path) -> list[str]:
@@ -232,6 +252,8 @@ def _merge_current_results(
     current_ids: Sequence[str],
     history: Path | None,
     work: Path,
+    *,
+    limit: int | None = None,
 ) -> Path:
     """Copy history and current Results into a new store; current runs win on collision.
 
@@ -240,13 +262,26 @@ def _merge_current_results(
     merged = work / "merged-results"
     (merged / "runs").mkdir(parents=True)
     current_set = set(current_ids)
+    hist_source: dict[str, str] | None = None
+    hist_more = False
     if history is not None:
+        _, hist_source, hist_more = _read_index_descriptor(history)
         for run_id in _saved_runs(history):
             if run_id not in current_set:
                 shutil.copytree(history / "runs" / run_id, merged / "runs" / run_id)
     for run_id in current_ids:
         shutil.copytree(current_results / "runs" / run_id, merged / "runs" / run_id)
-    rebuild_index(merged)
+    total_ids = sorted(entry.name for entry in (merged / "runs").iterdir() if entry.is_dir())
+    dropped = False
+    if limit is not None and len(total_ids) > limit:
+        for run_id in total_ids[:-limit]:
+            shutil.rmtree(merged / "runs" / run_id)
+        total_ids = total_ids[-limit:]
+        dropped = True
+    more_available = (
+        True if (dropped or (hist_more and limit is not None and len(total_ids) >= limit)) else None
+    )
+    rebuild_index(merged, limit=limit, source=hist_source, more_available=more_available)
     return merged
 
 
@@ -307,13 +342,15 @@ def select_history_results(
         if current_results is None:
             _cap_runs(loaded, valid_limit)
             return loaded, DEFAULT_BRANCH_HISTORY
-        merged = _merge_current_results(current_results, current_ids, loaded, work)
-        _cap_runs(merged, valid_limit)
+        merged = _merge_current_results(
+            current_results, current_ids, loaded, work, limit=valid_limit
+        )
         return merged, DEFAULT_BRANCH_HISTORY
 
     if current_results is not None:
-        only_current = _merge_current_results(current_results, current_ids, None, work)
-        _cap_runs(only_current, valid_limit)
+        only_current = _merge_current_results(
+            current_results, current_ids, None, work, limit=valid_limit
+        )
         return only_current, CURRENT_RESULTS
 
     if fallback_results is not None and _saved_runs(fallback_results):
@@ -710,6 +747,7 @@ def overlay_revisions(
     ids = list(run_ids(results_dir))
     if not ids:
         raise HistoryPreparationError("No saved runs found in the input results directory.")
+    in_limit, in_source, in_more = _read_index_descriptor(results_dir)
 
     workflow = revision_workflow.strip()
     if not workflow and paired_artifact_prefix.strip():
@@ -824,8 +862,23 @@ def overlay_revisions(
         staging = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=f".{output_dir.name}.tmp-"))
         try:
             adapter._save_all_or_none(staging, selected_folders)
-            index_source = source or {"kind": adapter.SOURCE_KIND, "location": f"{owner}/{name}"}
-            rebuild_index(staging, limit=limit, source=index_source)
+            index_source = (
+                source
+                if source is not None
+                else (in_source or {"kind": adapter.SOURCE_KIND, "location": f"{owner}/{name}"})
+            )
+            effective_limit = limit if limit is not None else in_limit
+            effective_more = (
+                True
+                if (in_more and effective_limit is not None and len(ids) >= effective_limit)
+                else None
+            )
+            rebuild_index(
+                staging,
+                limit=effective_limit,
+                source=index_source,
+                more_available=effective_more,
+            )
             os.rename(staging, output_dir)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
