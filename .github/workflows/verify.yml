@@ -278,7 +278,7 @@ jobs:
           planned: ${{ steps.junit_smoke_fixtures.outputs.planned }}
           output: ${{ runner.temp }}/scenario-junit-smoke/scenarios.xml
           suite-name: results-github-actions-export-junit-smoke
-          artifact-name: scenario-junit-demo-${{ github.event.pull_request.head.sha || github.sha }}
+          artifact-name: scenario-junit-demo-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
           check-name: Scenario JUnit demo (fixture data)
           publish-check: 'true'
           upload-artifact: 'true'
@@ -291,6 +291,7 @@ jobs:
           OUT_FAILURES: ${{ steps.junit_smoke.outputs.failures }}
           OUT_ERRORS: ${{ steps.junit_smoke.outputs.errors }}
           OUT_SKIPPED: ${{ steps.junit_smoke.outputs.skipped }}
+          OUT_CHECK_URL: ${{ steps.junit_smoke.outputs.check-url }}
         run: |
           test -f "$OUT_XML"
           test "$OUT_TESTS" = "3"
@@ -298,6 +299,10 @@ jobs:
           test "$OUT_FAILURES" = "1"
           test "$OUT_ERRORS" = "1"
           test "$OUT_SKIPPED" = "0"
+          case "$OUT_CHECK_URL" in
+            https://*) ;;
+            *) echo "Expected https:// check-url output, got: $OUT_CHECK_URL" >&2; exit 1 ;;
+          esac
   verify-fixture-load:
     needs: [verify]
     if: github.event.action != 'closed' && needs.verify.outputs.artifact-id != ''

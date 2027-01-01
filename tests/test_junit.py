@@ -4,14 +4,13 @@
 from __future__ import annotations
 
 import json
-import sys
-import types
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
+from livingproof_results_github_actions import junit as junit_wrapper
 from livingproof_results_github_actions.cli import results_github_actions
 
 
@@ -70,12 +69,7 @@ class _FakeReport:
         return data
 
 
-def _install_fake_results_junit(monkeypatch, *, calls: dict[str, object], report: _FakeReport):
-    mod = types.ModuleType("livingproof_results.junit")
-    mod.DEFAULT_SUITE_NAME = "livingproof-scenarios"
-    mod.JUnitReport = _FakeReport
-    mod.JUnitTestCase = _FakeCase
-
+def _patch_wrapper_calls(monkeypatch, *, calls: dict[str, object], report: _FakeReport):
     def collect_run_folders(runs_dir: Path) -> list[Path]:
         calls.setdefault("collect_run_folders", []).append(Path(runs_dir))  # type: ignore[union-attr]
         if not runs_dir.is_dir():
@@ -105,14 +99,10 @@ def _install_fake_results_junit(monkeypatch, *, calls: dict[str, object], report
         Path(output).write_text(report.xml, encoding="utf-8")
         return report
 
-    mod.collect_run_folders = collect_run_folders
-    mod.load_planned_trials = load_planned_trials
-    mod.write_junit = write_junit
-    monkeypatch.setitem(sys.modules, "livingproof_results.junit", mod)
-    monkeypatch.delitem(sys.modules, "livingproof_results_github_actions.junit", raising=False)
-    import livingproof_results_github_actions.junit as wrapper
-
-    return wrapper
+    monkeypatch.setattr(junit_wrapper, "collect_run_folders", collect_run_folders)
+    monkeypatch.setattr(junit_wrapper, "load_planned_trials", load_planned_trials)
+    monkeypatch.setattr(junit_wrapper, "write_junit", write_junit)
+    return junit_wrapper
 
 
 def _sample_report() -> _FakeReport:
@@ -166,7 +156,7 @@ def _sample_report() -> _FakeReport:
 def test_export_junit_results_dir_and_cli_outputs(tmp_path, monkeypatch):
     calls: dict[str, object] = {}
     report = _sample_report()
-    _install_fake_results_junit(monkeypatch, calls=calls, report=report)
+    _patch_wrapper_calls(monkeypatch, calls=calls, report=report)
 
     results_dir = tmp_path / "results"
     run_a = results_dir / "runs" / "0193a8f0-0000-7000-8000-000000000001"
@@ -245,13 +235,18 @@ def test_export_junit_results_dir_and_cli_outputs(tmp_path, monkeypatch):
     assert "Non-blocking CI test report." in summary
 
 
-def test_export_junit_rejects_symlink_and_missing_results_dir(tmp_path, monkeypatch):
+def test_export_junit_rejects_symlink_missing_file_and_empty_dir(tmp_path, monkeypatch):
     calls: dict[str, object] = {}
-    wrapper = _install_fake_results_junit(monkeypatch, calls=calls, report=_sample_report())
+    wrapper = _patch_wrapper_calls(monkeypatch, calls=calls, report=_sample_report())
 
     missing = tmp_path / "missing"
     with pytest.raises(FileNotFoundError, match="Results directory does not exist"):
         wrapper.export_junit_report(tmp_path / "out.xml", results_dir=missing)
+
+    regular_file = tmp_path / "not-a-dir"
+    regular_file.write_text("x", encoding="utf-8")
+    with pytest.raises(NotADirectoryError, match="not a directory"):
+        wrapper.export_junit_report(tmp_path / "out.xml", results_dir=regular_file)
 
     real = tmp_path / "real"
     (real / "runs").mkdir(parents=True)
@@ -260,9 +255,11 @@ def test_export_junit_rejects_symlink_and_missing_results_dir(tmp_path, monkeypa
     with pytest.raises(ValueError, match="must not be a symlink"):
         wrapper.export_junit_report(tmp_path / "out.xml", results_dir=link)
 
+    with pytest.raises(ValueError, match="No run folders were found"):
+        wrapper.export_junit_report(tmp_path / "out.xml", results_dir=real)
 
-def test_export_junit_cli_requires_at_least_one_input(tmp_path, monkeypatch):
-    _install_fake_results_junit(monkeypatch, calls={}, report=_sample_report())
+
+def test_export_junit_cli_requires_at_least_one_input(tmp_path):
     res = CliRunner().invoke(
         results_github_actions,
         ["export-junit", "--out", str(tmp_path / "out.xml")],
@@ -271,7 +268,61 @@ def test_export_junit_cli_requires_at_least_one_input(tmp_path, monkeypatch):
     assert "Provide at least one of --run, --runs-dir, --results-dir, or --planned" in res.output
 
 
-def test_format_step_summary_bounds_rows_and_blocks_unsafe_check_url(tmp_path, monkeypatch):
+def test_export_junit_cli_rejects_newline_in_output_for_github_output(tmp_path, monkeypatch):
+    _patch_wrapper_calls(monkeypatch, calls={}, report=_sample_report())
+    real = tmp_path / "real"
+    (real / "runs" / "r1").mkdir(parents=True)
+    bad_out = tmp_path / "bad\nexists=false.xml"
+    gh_out = tmp_path / "github-output"
+    res = CliRunner().invoke(
+        results_github_actions,
+        [
+            "export-junit",
+            "--results-dir",
+            str(real),
+            "--out",
+            str(bad_out),
+            "--github-output",
+            str(gh_out),
+        ],
+    )
+    assert res.exit_code != 0
+    assert "must not contain newline characters" in res.output
+    assert not gh_out.exists()
+
+
+def test_format_step_summary_escapes_html_links_images_and_code_spans():
+    report = _FakeReport(
+        suite_name='<a href="https://evil.example">Click</a> & [link](https://evil.example)',
+        testcases=(
+            _FakeCase(
+                classname="livingproof.s",
+                name="![x](https://tracker.example/p.png)",
+                outcome="failure",
+                time_s=0.5,
+                message='<img src="https://tracker.example/i.png"> [click](https://evil.example)',
+                properties=(("report_url", "https://@example.com/run/1"),),
+            ),
+        ),
+    )
+    summary = junit_wrapper.format_step_summary(
+        report,  # type: ignore[arg-type]
+        artifact_name="a`[click](https://evil.example)`b",
+        check_url="https://user:pass@example.com/run/1",
+    )
+    assert "<a " not in summary
+    assert "<img " not in summary
+    assert "&lt;a href=" in summary
+    assert "&lt;img src=" in summary
+    assert "&amp;" in summary
+    assert "\\[link\\](https://evil.example)" in summary
+    assert "\\[click\\](https://evil.example)" in summary
+    assert "``a`[click](https://evil.example)`b``" in summary
+    assert "Check:" not in summary
+    assert "[View](" not in summary
+
+
+def test_format_step_summary_bounds_rows_and_blocks_unsafe_check_url():
     cases = tuple(
         _FakeCase(
             classname="livingproof.s",
@@ -282,10 +333,9 @@ def test_format_step_summary_bounds_rows_and_blocks_unsafe_check_url(tmp_path, m
         for i in range(60)
     )
     report = _FakeReport(suite_name="many", testcases=cases)
-    wrapper = _install_fake_results_junit(monkeypatch, calls={}, report=report)
-    summary = wrapper.format_step_summary(
-        report,
-        check_url="https://user:pass@example.com/run/1",
+    summary = junit_wrapper.format_step_summary(
+        report,  # type: ignore[arg-type]
+        check_url="https://@example.com/run/1",
     )
     assert "Check:" not in summary
     assert "... and 10 more testcase(s) in the JUnit XML artifact." in summary

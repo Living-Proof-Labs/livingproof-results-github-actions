@@ -8,6 +8,7 @@ bounded, escaped Markdown formatting for ``GITHUB_STEP_SUMMARY``.
 
 from __future__ import annotations
 
+import html
 import re
 from collections.abc import Iterable
 from pathlib import Path
@@ -25,6 +26,8 @@ from livingproof_results.junit import (
 MAX_SUMMARY_ROWS = 50
 MAX_CELL_CHARS = 140
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_BACKTICK_RUN = re.compile(r"`+")
+_UNSAFE_URL_CHARS = frozenset(("<", ">", "(", ")", "[", "]", "`", "\\", '"', "'"))
 _OUTCOME_LABELS = {
     "passed": "PASS",
     "failure": "FAIL",
@@ -40,23 +43,39 @@ def _safe_http_url(url: str | None) -> str | None:
     cleaned = url.strip()
     if not cleaned or _CONTROL_CHARS.search(cleaned):
         return None
-    if any(ch in cleaned for ch in (" ", "\t", "<", ">", "(", ")", "[", "]", "`")):
+    if any(ch.isspace() or ch in _UNSAFE_URL_CHARS for ch in cleaned):
         return None
     parsed = urlsplit(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         return None
     return cleaned
 
 
 def _md_cell(value: object, *, max_chars: int = MAX_CELL_CHARS) -> str:
-    """Escape text for a single Markdown table cell and bound its length."""
+    """Escape HTML and Markdown syntax for a single table cell or heading, bounding length first."""
     text = _CONTROL_CHARS.sub(" ", str(value))
     text = " ".join(text.split())
     if len(text) > max_chars:
         text = text[: max_chars - 1].rstrip() + "…"
-    return text.replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+    escaped = html.escape(text, quote=False)
+    for char in ("\\", "|", "`", "[", "]"):
+        escaped = escaped.replace(char, f"\\{char}")
+    return escaped
+
+
+def _md_code_span(value: object, *, max_chars: int = 160) -> str:
+    """Render ``value`` inside a CommonMark inline code span safe against backtick breakouts."""
+    text = _CONTROL_CHARS.sub(" ", str(value))
+    text = " ".join(text.split())
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    longest = max((len(match.group(0)) for match in _BACKTICK_RUN.finditer(text)), default=0)
+    fence = "`" * (longest + 1)
+    if text.startswith("`") or text.endswith("`") or (text.startswith(" ") and text.endswith(" ")):
+        return f"{fence} {text} {fence}"
+    return f"{fence}{text}{fence}"
 
 
 def _scenario_label(case: JUnitTestCase) -> str:
@@ -79,10 +98,15 @@ def collect_results_dir_runs(results_dir: Path) -> list[Path]:
             f"Results directory must not be a symlink: {root}. "
             "Pass the real canonical results directory with --results-dir."
         )
-    if not root.is_dir():
+    if not root.exists():
         raise FileNotFoundError(
             f"Results directory does not exist: {root}. "
             "Pass an existing canonical results directory containing runs/."
+        )
+    if not root.is_dir():
+        raise NotADirectoryError(
+            f"Results path is not a directory: {root}. "
+            "Pass a canonical results directory containing runs/."
         )
     return collect_run_folders(root / "runs")
 
@@ -105,6 +129,11 @@ def export_junit_report(
         folders.extend(collect_results_dir_runs(Path(results_dir)))
     planned = load_planned_trials(Path(planned_path)) if planned_path is not None else None
     if not folders and planned is None:
+        if runs_dir is not None or results_dir is not None:
+            raise ValueError(
+                "No run folders were found in the provided directory and no --planned file was given. "
+                "Verify the directory contains run folders or pass --planned to report missing trials."
+            )
         raise ValueError(
             "Provide at least one of --run, --runs-dir, --results-dir, or --planned. "
             "Example: livingproof-results-github-actions export-junit "
@@ -138,7 +167,7 @@ def format_step_summary(
     if safe_check_url:
         lines.append(f"Check: {safe_check_url}")
     if artifact_name and artifact_name.strip():
-        lines.append(f"JUnit XML artifact: `{_md_cell(artifact_name.strip(), max_chars=160)}`")
+        lines.append(f"JUnit XML artifact: {_md_code_span(artifact_name.strip(), max_chars=160)}")
 
     if report.testcases:
         lines.extend(
@@ -149,7 +178,10 @@ def format_step_summary(
             ]
         )
         for case in report.testcases[:MAX_SUMMARY_ROWS]:
-            outcome = _OUTCOME_LABELS.get(case.outcome, case.outcome.upper())
+            outcome = _md_cell(
+                _OUTCOME_LABELS.get(case.outcome, case.outcome.upper()),
+                max_chars=24,
+            )
             scenario = _md_cell(_scenario_label(case), max_chars=64)
             name = _md_cell(case.name, max_chars=96)
             detail = _md_cell(case.message or "", max_chars=MAX_CELL_CHARS)

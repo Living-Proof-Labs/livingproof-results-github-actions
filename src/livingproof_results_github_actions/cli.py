@@ -526,9 +526,14 @@ def export_junit_command(
                 check_url=check_url,
             )
         if github_output is not None:
+            output_str = str(output_path)
+            if "\n" in output_str or "\r" in output_str:
+                raise ValueError(
+                    "--out must not contain newline characters when --github-output is set."
+                )
             with github_output.open("a", encoding="utf-8") as handle:
                 handle.write(
-                    f"output={output_path}\n"
+                    f"output={output_str}\n"
                     "exists=true\n"
                     f"tests={report.tests}\n"
                     f"passed={report.passed}\n"

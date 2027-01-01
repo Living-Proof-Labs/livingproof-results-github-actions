@@ -61,7 +61,9 @@ def _run_export(
             "INPUT_OUTPUT": str(tmp_path / "scenarios.xml"),
             "INPUT_SUITE_NAME": "livingproof-scenarios",
             "INPUT_REPORT_BASE_URL": "",
+            "INPUT_UPLOAD_ARTIFACT": "true",
             "INPUT_ARTIFACT_NAME": "livingproof-scenario-junit-1-1",
+            "INPUT_DEFAULT_ARTIFACT_NAME": "livingproof-scenario-junit-99-2",
             "INPUT_WRITE_SUMMARY": "true",
         }
     )
@@ -95,18 +97,21 @@ def test_export_junit_action_uses_isolated_frozen_lock(tmp_path):
     assert "--runs-dir" not in log
     assert "--planned" not in log
     assert "--report-base-url" not in log
+    gh_out = (tmp_path / "github-output").read_text(encoding="utf-8")
+    assert "artifact-name=livingproof-scenario-junit-1-1" in gh_out
 
 
-def test_export_junit_action_forwards_optional_flags_and_multiline_runs(tmp_path):
+def test_export_junit_action_forwards_optional_flags_and_spaces_in_run_paths(tmp_path):
     proc = _run_export(
         tmp_path,
         {
             "INPUT_RESULTS_DIR": "",
             "INPUT_RUNS_DIR": "runs-dir",
-            "INPUT_RUNS": "run-a\n  run-b\t\nrun-c  ",
+            "INPUT_RUNS": "run a\n  run-b\r\n\n  run c  ",
             "INPUT_PLANNED": "planned.json",
             "INPUT_REPORT_BASE_URL": "https://example.com/reports/",
             "INPUT_WRITE_SUMMARY": "false",
+            "INPUT_UPLOAD_ARTIFACT": "false",
             "INPUT_ARTIFACT_NAME": "",
         },
     )
@@ -114,19 +119,33 @@ def test_export_junit_action_forwards_optional_flags_and_multiline_runs(tmp_path
     log = proc.command_log  # type: ignore[attr-defined]
     assert "--results-dir" not in log
     assert "--runs-dir=runs-dir" in log
-    assert "--run=run-a --run=run-b --run=run-c" in log
+    assert "--run=run a --run=run-b --run=run c" in log
     assert "--planned=planned.json" in log
     assert "--report-base-url=https://example.com/reports/" in log
     assert "--summary-file" not in log
     assert "--artifact-name" not in log
+    gh_out = (tmp_path / "github-output").read_text(encoding="utf-8")
+    assert "artifact-name=\n" in gh_out
+
+
+def test_export_junit_action_trims_whitespace_only_artifact_name(tmp_path):
+    proc = _run_export(tmp_path, {"INPUT_ARTIFACT_NAME": "   \t  "})
+    assert proc.returncode == 0, proc.stderr
+    log = proc.command_log  # type: ignore[attr-defined]
+    assert "--artifact-name=livingproof-scenario-junit-99-2" in log
+    gh_out = (tmp_path / "github-output").read_text(encoding="utf-8")
+    assert "artifact-name=livingproof-scenario-junit-99-2" in gh_out
 
 
 def test_export_junit_action_is_non_blocking_and_keeps_default_retention():
     text = _action_text()
     assert "dorny/test-reporter@14de1c42f731ff496d1e7aab59552145f4d84f13" in text
+    assert "use-actions-summary: 'false'" in text
     assert "fail-on-error: false" in text
     assert "fail-on-empty: true" in text
+    assert "steps.report.outputs.url_html" in text
     assert "steps.export.outputs.exists == 'true'" in text
+    assert "!cancelled() && inputs.upload-artifact == 'true'" in text
     assert "hashFiles(" not in text
     assert "retention-days:" not in text
     assert "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02" in text

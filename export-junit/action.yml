@@ -25,8 +25,8 @@ inputs:
     default: ''
   runs:
     description: >-
-      Optional newline- or whitespace-separated list of individual run folder
-      paths from this execution.
+      Optional newline-separated list of individual run folder paths from this
+      execution.
     required: false
     default: ''
   planned:
@@ -36,7 +36,9 @@ inputs:
     required: false
     default: ''
   output:
-    description: Destination path for the exported JUnit XML file.
+    description: >-
+      Destination path for the exported JUnit XML file. Avoid commas or glob
+      metacharacters when publish-check is 'true'.
     required: false
     default: 'artifacts/scenarios.xml'
   suite-name:
@@ -64,8 +66,8 @@ inputs:
   publish-check:
     description: >-
       When 'true', publish a non-blocking GitHub Check run with
-      dorny/test-reporter (fail-on-error: false). Requires checks: write on the
-      calling job; set 'false' for read-only jobs.
+      dorny/test-reporter (fail-on-error: false, use-actions-summary: 'false').
+      Requires checks: write on the calling job; set 'false' for read-only jobs.
     required: false
     default: 'true'
   check-name:
@@ -102,10 +104,10 @@ outputs:
     value: ${{ steps.export.outputs.time_s }}
   artifact-name:
     description: Name of the uploaded JUnit XML artifact (empty when upload-artifact is false).
-    value: ${{ inputs.upload-artifact == 'true' && (inputs.artifact-name || format('livingproof-scenario-junit-{0}-{1}', github.run_id, github.run_attempt)) || '' }}
+    value: ${{ steps.export.outputs.artifact-name }}
   check-url:
-    description: URL of the published GitHub Check run (empty when publish-check is false).
-    value: ${{ steps.report.outputs.url }}
+    description: Browser URL of the published GitHub Check run (empty when publish-check is false).
+    value: ${{ steps.report.outputs.url_html }}
 
 runs:
   using: composite
@@ -135,10 +137,24 @@ runs:
         INPUT_OUTPUT: ${{ inputs.output }}
         INPUT_SUITE_NAME: ${{ inputs.suite-name }}
         INPUT_REPORT_BASE_URL: ${{ inputs.report-base-url }}
-        INPUT_ARTIFACT_NAME: ${{ inputs.upload-artifact == 'true' && (inputs.artifact-name || format('livingproof-scenario-junit-{0}-{1}', github.run_id, github.run_attempt)) || '' }}
+        INPUT_UPLOAD_ARTIFACT: ${{ inputs.upload-artifact }}
+        INPUT_ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        INPUT_DEFAULT_ARTIFACT_NAME: livingproof-scenario-junit-${{ github.run_id }}-${{ github.run_attempt }}
         INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
       run: |
         set -euo pipefail
+        artifact_name=""
+        if [ "$INPUT_UPLOAD_ARTIFACT" = "true" ]; then
+          trimmed_name="${INPUT_ARTIFACT_NAME#"${INPUT_ARTIFACT_NAME%%[![:space:]]*}"}"
+          trimmed_name="${trimmed_name%"${trimmed_name##*[![:space:]]}"}"
+          artifact_name="${trimmed_name:-$INPUT_DEFAULT_ARTIFACT_NAME}"
+        fi
+        case "$artifact_name" in
+          *$'\n'*|*$'\r'*)
+            echo "::error::artifact-name must not contain newlines." >&2
+            exit 1
+            ;;
+        esac
         args=(
           --out="$INPUT_OUTPUT"
           --suite-name="$INPUT_SUITE_NAME"
@@ -151,12 +167,14 @@ runs:
           args+=(--runs-dir="$INPUT_RUNS_DIR")
         fi
         if [ -n "$INPUT_RUNS" ]; then
-          IFS=$' \t\r\n' read -r -d '' -a run_paths < <(printf '%s' "$INPUT_RUNS") || true
-          for run_path in "${run_paths[@]}"; do
+          while IFS= read -r run_path || [ -n "$run_path" ]; do
+            run_path="${run_path%$'\r'}"
+            run_path="${run_path#"${run_path%%[![:space:]]*}"}"
+            run_path="${run_path%"${run_path##*[![:space:]]}"}"
             if [ -n "$run_path" ]; then
               args+=(--run="$run_path")
             fi
-          done
+          done <<< "$INPUT_RUNS"
         fi
         if [ -n "$INPUT_PLANNED" ]; then
           args+=(--planned="$INPUT_PLANNED")
@@ -164,8 +182,8 @@ runs:
         if [ -n "$INPUT_REPORT_BASE_URL" ]; then
           args+=(--report-base-url="$INPUT_REPORT_BASE_URL")
         fi
-        if [ -n "$INPUT_ARTIFACT_NAME" ]; then
-          args+=(--artifact-name="$INPUT_ARTIFACT_NAME")
+        if [ -n "$artifact_name" ]; then
+          args+=(--artifact-name="$artifact_name")
         fi
         if [ "$INPUT_WRITE_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           args+=(--summary-file="$GITHUB_STEP_SUMMARY")
@@ -173,6 +191,7 @@ runs:
         UV_PROJECT_ENVIRONMENT="${RUNNER_TEMP}/livingproof-results-github-actions-junit-venv" \
           uv run --frozen --no-dev --project "$GITHUB_ACTION_PATH/.." -- \
           livingproof-results-github-actions export-junit "${args[@]}"
+        printf 'artifact-name=%s\n' "$artifact_name" >> "$GITHUB_OUTPUT"
 
     - name: Publish scenario JUnit Check run
       id: report
@@ -182,28 +201,28 @@ runs:
         name: ${{ inputs.check-name }}
         path: ${{ inputs.output }}
         reporter: java-junit
+        use-actions-summary: 'false'
         fail-on-error: false
         fail-on-empty: true
 
     - name: Append Check URL to job summary
-      if: ${{ inputs.write-summary == 'true' && steps.report.outputs.url != '' }}
+      if: ${{ inputs.write-summary == 'true' && steps.report.outputs.url_html != '' }}
       shell: bash
       env:
-        CHECK_URL: ${{ steps.report.outputs.url }}
+        CHECK_URL: ${{ steps.report.outputs.url_html }}
       run: |
         set -euo pipefail
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          case "$CHECK_URL" in
-            http://*|https://*)
-              printf 'Check: %s\n' "$CHECK_URL" >> "$GITHUB_STEP_SUMMARY"
-              ;;
-          esac
+          url_re='^https?://[^][:space:]<>()[\"`'\'']+$'
+          if [[ "$CHECK_URL" =~ $url_re ]]; then
+            printf 'Check: %s\n' "$CHECK_URL" >> "$GITHUB_STEP_SUMMARY"
+          fi
         fi
 
     - name: Upload scenario JUnit XML artifact
-      if: ${{ inputs.upload-artifact == 'true' && steps.export.outputs.exists == 'true' }}
+      if: ${{ !cancelled() && inputs.upload-artifact == 'true' && steps.export.outputs.exists == 'true' }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: ${{ inputs.artifact-name || format('livingproof-scenario-junit-{0}-{1}', github.run_id, github.run_attempt) }}
+        name: ${{ steps.export.outputs.artifact-name }}
         path: ${{ inputs.output }}
         if-no-files-found: error
