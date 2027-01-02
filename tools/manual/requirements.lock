@@ -29,9 +29,9 @@ jsonschema-specifications==2025.9.1 \
     --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe \
     --hash=sha256:b540987f239e745613c7a9176f3edb72b832a4ac465cf02712288397832b5e8d
     # via jsonschema
-livingproof-reporter==5.26.6 \
-    --hash=sha256:bcd0778eaa67b05fc0011b436408939e37baea5df3b1ea23631302cc61c432e2 \
-    --hash=sha256:de3800b5871c796db5005b3466b26f8e1c3b4b2a7d35b80ec3295b949c73e850
+livingproof-reporter==5.26.9 \
+    --hash=sha256:0d49faa94a091e61e611309833143714c7b35e0281bdd862a6a4579a8e5368a0 \
+    --hash=sha256:cb9b5677bb144e5a799f1cdb4413457c742d59e56eca6c8c34e358c3debc21ab
     # via -r tools/manual/requirements.in
 livingproof-results==4.11.3 \
     --hash=sha256:4826d2d7d20f32736a0cf831b05e240e2e668f567195caf46a9debab99aadd9d \
