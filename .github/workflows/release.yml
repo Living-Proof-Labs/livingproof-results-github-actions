@@ -20,7 +20,7 @@ jobs:
       vars.RELEASES_ENABLED != 'false' && needs.verify.result == 'success'
     permissions:
       contents: write
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@v1.5.39
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@v1.5.40
     with:
       draft-release: true
   package:
@@ -76,7 +76,7 @@ jobs:
         working-directory: dist
         run: sha256sum --strict -c SHA256SUMS
       - name: Attach assets and publish draft release
-        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@e7f1d8144ea2198258b0b8c260aa9024312c09c4 # v10.0.72
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@3c430d7afe9214eea5fe1cd062aa2827b322af2f # v10.0.73
         with:
           asset-policy: strict
           tag: ${{ needs.release.outputs.git-tag }}
@@ -126,7 +126,7 @@ jobs:
           ref: ${{ needs.release.outputs.git-tag }}
           persist-credentials: false
       - id: build
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/build-manual@744840f6f407f1666e46e2f3476e222ba2457ef7 # v2.14.8
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/build-manual@ab3545e0541d8e55d4bee8d22c42eceeb5375975 # v2.14.9
         with:
           mode: release
           version: ${{ needs.release.outputs.version }}
@@ -252,7 +252,7 @@ jobs:
           test -f "$RUNNER_TEMP/release-manual/index.html"
       - name: Assemble the release manual with open PR previews
         if: steps.freshness.outputs.current == 'true'
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@744840f6f407f1666e46e2f3476e222ba2457ef7 # v2.14.8
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@ab3545e0541d8e55d4bee8d22c42eceeb5375975 # v2.14.9
         with:
           main-dir: ${{ runner.temp }}/release-manual
           preview-workflow: verify.yml
@@ -261,6 +261,6 @@ jobs:
       - name: Deploy manual
         if: steps.freshness.outputs.current == 'true'
         id: deployment
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@744840f6f407f1666e46e2f3476e222ba2457ef7 # v2.14.8
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@ab3545e0541d8e55d4bee8d22c42eceeb5375975 # v2.14.9
         with:
           artifact_name: github-pages-${{ github.run_attempt }}
